@@ -68,7 +68,10 @@ def _targets_existing_user_project(target: str) -> bool:
         return False
     if sort_session.is_ai_created(target):
         return False
-    return things_repo.project(target) is not None
+    try:
+        return things_repo.project(target) is not None
+    except ValueError:  # things.py raises for a non-task UUID, such as an Area's
+        return False
 
 
 # ---------- module-level tool functions (testable without FastMCP) ----------
