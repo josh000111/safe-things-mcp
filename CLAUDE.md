@@ -9,7 +9,7 @@ Python FastMCP **stdio** server for Things 3 on macOS. V1: full reads (read-only
 ## Hard rules
 
 - **Before any write-path test, run `whoami`.** If it returns `joshsmith` (main user), STOP and confirm with the user. Write tests should run as the `Test` user.
-- **If a session genuinely needs to touch the main user's real Things DB, run `backup_things3.sh` first** and confirm a fresh timestamped `.thingsdatabase` landed in `~/Documents/Things DB Backups (Cultured Code)/`.
+- **If a session genuinely needs to touch the main user's real Things DB, run `scripts/backup_things3.sh` first** and confirm a fresh timestamped `.thingsdatabase` landed in `~/Documents/Things DB Backups (Cultured Code)/`.
 - **Never edit `~/Library/Group Containers/JLMPQHK86H.com.culturedcode.ThingsMac/` directly.** All writes go through the URL scheme. The Inbox-only guard lives in `services/url_scheme.py` (`build_add_url` must raise `ValueError` for non-Inbox lists) — do not add a bypass.
 
 ## V2 acceptance gate
