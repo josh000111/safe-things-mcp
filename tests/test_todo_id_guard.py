@@ -206,3 +206,14 @@ async def test_reorder_project_container_still_rejects_non_member_ids(world, mon
         await propose.propose_reorder_todos(PROJ_B, [PROJ, T1])
     assert pending.list_all() == []
     _assert_untouched(world)
+
+
+async def test_bulk_delete_todo_refuses_an_already_trashed_item(world):
+    """things.py flags trashed rows with ``trashed`` (no ``list`` key); the
+    whole batch is refused before any undo row or command."""
+    world.rows[T2]["trashed"] = True
+    before = len(world.commands)
+    with pytest.raises(ValueError, match="already in Trash"):
+        await bulk_delete_todo.execute({"todo_ids": [T1, T2]})
+    assert len(world.commands) == before
+    assert undo_log.recent(limit=10) == []

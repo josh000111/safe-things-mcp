@@ -4,10 +4,11 @@ Uses AppleScript ``delete`` which moves the project to Things Trash.
 Undo uses AppleScript to move the project back to Anytime (original area
 restore is not supported by Things' SDEF).
 
-The delete and undo scripts use a ``try … on error … end try`` cascade:
-``project id`` is tried first (works for URL-scheme-created and active
-projects); on failure falls back to ``to do id`` (needed for cancelled/
-Logbook projects that are unreachable via ``project id``).
+For open projects the delete and undo scripts use a ``try … on error … end
+try`` cascade: ``project id`` first, then ``to do id``. A completed/canceled
+project is deleted through the Logbook list (the direct forms fail with
+-1728), and its undo re-applies status and date after the move, which would
+otherwise reopen it. Verified live 2026-12-12.
 
 This kind is in ``NEVER_BYPASS_KINDS`` — explicit confirm required.
 
@@ -20,6 +21,7 @@ from .. import preview_names as pn
 from .. import ref_checks
 from .. import applescript
 from ...state import undo_log
+from . import delete_todo
 
 KIND = "delete_project"
 
@@ -67,7 +69,7 @@ async def execute(payload: dict) -> dict:
             f"No project found with id={project_id!r}. It may already be deleted "
             "or the id may be wrong. Use list/search tools to find it."
         )
-    if before.get("list") == "Trash":
+    if before.get("trashed"):  # things.py rows carry `trashed`, never a `list` key
         raise ValueError(
             f"Project {project_id!r} is already in Trash. "
             "Nothing to delete."
@@ -85,16 +87,27 @@ async def execute(payload: dict) -> dict:
     )
 
     safe_id = applescript.escape(project_id)
-    script = (
-        f'tell application "Things3"\n'
-        f'    try\n'
-        f'        delete (project id "{safe_id}")\n'
-        f'    on error\n'
-        f'        delete (to do id "{safe_id}")\n'
-        f'    end try\n'
-        f'end tell'
-    )
-    await applescript.run_script(script)
+    if before.get("status") in ("completed", "canceled"):
+        # Neither direct form reaches a finished project (-1728).
+        script = delete_todo.delete_script(project_id, before["status"])
+    else:
+        script = (
+            f'tell application "Things3"\n'
+            f'    try\n'
+            f'        delete (project id "{safe_id}")\n'
+            f'    on error\n'
+            f'        delete (to do id "{safe_id}")\n'
+            f'    end try\n'
+            f'end tell'
+        )
+    try:
+        await applescript.run_script(script)
+    except Exception:
+        # Nothing was trashed: drop the row, or a later undo() would "restore"
+        # (move, and so reopen) a project that never left.
+        if not (ref_checks.check_project(project_id) or {}).get("trashed"):
+            undo_log.delete(entry_id)
+        raise
 
     undo_log.attach_target(entry_id, target_uuid=project_id, after_state={"status": "trashed"})
 
@@ -133,20 +146,32 @@ async def undo(undo_entry: dict) -> dict:
         )
 
     safe_id = applescript.escape(target_uuid)
+    before_state = undo_entry.get("before_state") or {}
+    status = (before_state.get("full") or {}).get("status")
+    if status in ("completed", "canceled"):
+        # A plain move would reopen it and erase its date.
+        action = delete_todo.keep_finish(
+            f'move (project id "{safe_id}") to list "Anytime"',
+            f'(project id "{safe_id}")',
+            status,
+        )
+    else:
+        action = (
+            f'try\n'
+            f'        move (project id "{safe_id}") to list "Anytime"\n'
+            f'    on error\n'
+            f'        move (to do id "{safe_id}") to list "Anytime"\n'
+            f'    end try'
+        )
     script = (
         f'tell application "Things3"\n'
-        f'    try\n'
-        f'        move (project id "{safe_id}") to list "Anytime"\n'
-        f'    on error\n'
-        f'        move (to do id "{safe_id}") to list "Anytime"\n'
-        f'    end try\n'
+        f'    {action}\n'
         f'    return ""\n'
         f'end tell'
     )
     await applescript.run_script(script)
     undo_log.delete(undo_entry["id"])
 
-    before_state = undo_entry.get("before_state") or {}
     return {
         "undone": True,
         "action_kind": KIND,

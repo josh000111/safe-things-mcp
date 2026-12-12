@@ -15,6 +15,7 @@ from .. import things_repo, applescript
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import delete_todo
 
 KIND = "bulk_delete_todo"
 
@@ -52,7 +53,7 @@ async def execute(payload: dict) -> dict:
                 f"No to-do found with id={uid!r}. Bulk delete aborts before "
                 "any mutation — fix the id list and retry."
             )
-        if row.get("list") == "Trash":
+        if row.get("trashed"):  # things.py rows carry `trashed`, never a `list` key
             raise ValueError(
                 f"To-do {uid!r} is already in Trash. "
                 "Bulk delete aborts before any mutation — remove it from the list."
@@ -60,8 +61,7 @@ async def execute(payload: dict) -> dict:
         items.append({
             "target_uuid": uid,
             "title": row.get("title"),
-            "original_list": row.get("list"),
-            "original_project": row.get("project"),
+            **delete_todo.snapshot_location(row),
         })
 
     entry_id = undo_log.record(
@@ -72,10 +72,21 @@ async def execute(payload: dict) -> dict:
         group_id=group_id,
     )
 
-    for item in items:
-        safe_id = applescript.escape(item["target_uuid"])
-        script = f'tell application "Things3" to delete (to do id "{safe_id}")'
-        await applescript.run_script(script)
+    try:
+        for item in items:
+            await applescript.run_script(
+                delete_todo.delete_script(item["target_uuid"], item.get("status"))
+            )
+    except Exception:
+        # Keep only what really reached the Trash, so undo() never moves the rest.
+        trashed = [i for i in items if delete_todo.reached_trash(i["target_uuid"])]
+        if trashed:
+            undo_log.update_before_state(
+                entry_id, {"items": trashed, "count": len(trashed)}
+            )
+        else:
+            undo_log.delete(entry_id)
+        raise
 
     return {
         "action_kind": KIND,
@@ -105,27 +116,7 @@ async def undo(undo_entry: dict) -> dict:
 
     for item in before["items"]:
         uid = item["target_uuid"]
-        original_project = item.get("original_project")
-        original_list = item.get("original_list") or "Inbox"
-        safe_id = applescript.escape(uid)
-
-        if original_project:
-            safe_proj = applescript.escape(original_project)
-            script = (
-                f'tell application "Things3"\n'
-                f'    move (to do id "{safe_id}") to project id "{safe_proj}"\n'
-                f'    return ""\n'
-                f'end tell'
-            )
-        else:
-            restore = _normalise_list_name(original_list)
-            safe_list = applescript.escape(restore)
-            script = (
-                f'tell application "Things3"\n'
-                f'    move (to do id "{safe_id}") to list "{safe_list}"\n'
-                f'    return ""\n'
-                f'end tell'
-            )
+        script = delete_todo.restore_script(uid, item)
         await applescript.run_script(script)
 
     undo_log.delete(undo_entry["id"])
@@ -136,18 +127,3 @@ async def undo(undo_entry: dict) -> dict:
         "count": len(before["items"]),
         "ids": [it["target_uuid"] for it in before["items"]],
     }
-
-
-_LIST_ALIASES: dict[str, str] = {
-    "inbox": "Inbox",
-    "today": "Today",
-    "anytime": "Anytime",
-    "someday": "Someday",
-    "upcoming": "Upcoming",
-    "logbook": "Logbook",
-    "trash": "Trash",
-}
-
-
-def _normalise_list_name(name: str) -> str:
-    return _LIST_ALIASES.get(name.lower(), "Inbox")
