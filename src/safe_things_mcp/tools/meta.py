@@ -16,6 +16,7 @@ from ..config import (
     resolve_things_db_path,
     things_db_access_problem,
 )
+from .. import build_stamp
 from ..models import HealthReport
 from ..services import things_repo
 from ..state import undo_log
@@ -140,6 +141,7 @@ def register(mcp: FastMCP) -> None:
         ).model_dump()
         # Added outside HealthReport so the model's existing fields stay untouched.
         report["things_db_access"] = things_db_access_problem() or "ok"
+        report["build"] = build_stamp.report()
         return report
 
     @mcp.tool()
