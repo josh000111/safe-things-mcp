@@ -7,9 +7,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 from typing import Any
 from urllib.parse import quote, urlencode
+
+_AUTH_TOKEN = re.compile(r"auth-token=[^&\s'\"]+")
+
+
+def _mask_token(text: str | bytes | None) -> str | None:
+    if text is None:
+        return None
+    if isinstance(text, bytes):
+        text = text.decode(errors="replace")
+    return _AUTH_TOKEN.sub("auth-token=***", text)
 
 
 def validate_tags(requested: list[str] | None) -> None:
@@ -381,10 +392,26 @@ def build_replace_checklist_url(
 
 
 async def launch(url: str) -> None:
-    """Hand the URL to macOS via `open`. Non-blocking on the event loop."""
-    await asyncio.to_thread(
-        subprocess.run,
-        ["open", url],
-        check=True,
-        capture_output=True,
-    )
+    """Hand the URL to macOS via `open`. Non-blocking on the event loop.
+
+    A failure is re-raised with the auth token masked, because the error text
+    reaches the MCP client.
+    """
+    try:
+        await asyncio.to_thread(
+            subprocess.run,
+            ["open", url],
+            check=True,
+            capture_output=True,
+        )
+        return
+    except subprocess.CalledProcessError as exc:
+        failure = subprocess.CalledProcessError(
+            exc.returncode,
+            ["open", _mask_token(url)],
+            _mask_token(exc.output),
+            _mask_token(exc.stderr),
+        )
+    # Raised outside ``except`` so the original, which holds the raw URL, is
+    # not attached as ``__context__``.
+    raise failure
