@@ -4,7 +4,7 @@ under a ``__NEWLY ADDED BY AI__`` marker heading.
 Algorithm:
 1. Validate project and all todos exist (fail-fast before any mutation).
 2. Capture prior to-do order and per-task inverse project membership.
-3. Write undo_log row BEFORE any mutation (CLAUDE.md V2 gate).
+3. Write undo_log row BEFORE any mutation (AGENTS.md V2 gate).
 4. Find-or-create the marker and separator (idempotent), patching the row as
    each one is created.
 5. Move each todo into the project via URL scheme.

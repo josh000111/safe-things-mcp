@@ -8,7 +8,7 @@ Each handler module exposes a uniform shape:
   agent surfaces to the user during the propose step.
 * ``execute(payload: dict) -> dict`` — async; performs the URL-scheme
   mutation. **Writes the undo_log row before the mutation** (per the
-  CLAUDE.md V2 acceptance gate), then patches in the new target UUID
+  AGENTS.md V2 acceptance gate), then patches in the new target UUID
   and after-state once polling confirms the change landed. Returns the
   tool result.
 * ``undo(undo_entry: dict) -> dict`` — async; reverses the action and

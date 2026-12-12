@@ -71,7 +71,7 @@ def build_add_url(
 
 # ---------- V2 builders (no Inbox-only guard) ----------
 #
-# CLAUDE.md hard rule: ``build_add_url`` above must continue to raise for
+# AGENTS.md hard rule: ``build_add_url`` above must continue to raise for
 # any non-Inbox list_id. V2 lives in separate functions so the V1 guard
 # stays in place as a tripwire.
 

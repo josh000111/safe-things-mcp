@@ -81,7 +81,7 @@ async def execute(payload: dict) -> dict:
     2. Snapshot the full pre-mutation row.
     3. Compute ``inverse_fields`` — what the URL-scheme call would need
        to look like to put each changed field back where it was.
-    4. Write undo_log row *before* the URL launch (CLAUDE.md hard rule).
+    4. Write undo_log row *before* the URL launch (AGENTS.md hard rule).
     5. Launch ``things:///update?id=X&<fields>&auth-token=Y``.
     6. Verify it landed (``undo_guard.send_and_verify``); an ignored URL
        raises and leaves no undo row.

@@ -52,7 +52,7 @@ async def execute(payload: dict) -> dict:
     2. Validate it is a dummy heading.
     3. Compute new dummy title.
     4. Snapshot before_state.
-    5. Write undo_log row BEFORE URL launch (CLAUDE.md hard rule).
+    5. Write undo_log row BEFORE URL launch (AGENTS.md hard rule).
     6. Launch things:///update.
     7. Verify it landed; an ignored URL raises and leaves no undo row.
     8. Patch undo_log.

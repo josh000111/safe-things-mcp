@@ -71,7 +71,7 @@ async def execute(payload: dict) -> dict:
 
     1. Validate project exists.
     2. Convert name to ``__NAME__`` format.
-    3. Write undo_log row BEFORE URL launch (CLAUDE.md hard rule).
+    3. Write undo_log row BEFORE URL launch (AGENTS.md hard rule).
     4. Launch ``things:///add?list-id=<project_id>&title=<dummy_title>``.
     5. Poll for the new task.
     6. Patch undo_log with the task UUID.

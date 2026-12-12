@@ -48,7 +48,7 @@ async def execute(payload: dict) -> dict:
     """Add the to-do. Pattern:
 
     1. Write the undo_log row *before* the URL scheme call (per the
-       CLAUDE.md V2 acceptance gate hard rule). On failure the row is kept
+       AGENTS.md V2 acceptance gate hard rule). On failure the row is kept
        only if the to-do turns out to exist (``undo_guard.undo_row``).
     2. Capture the pre-launch clock value (with 2s slack for sub-second
        skew between this process and SQLite's seconds-resolution

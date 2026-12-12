@@ -46,7 +46,7 @@ async def execute(payload: dict) -> dict:
     1. Resolve heading UUID.
     2. Validate it is a dummy heading.
     3. Check it isn't already deleted.
-    4. Write undo_log row BEFORE URL launch (CLAUDE.md hard rule).
+    4. Write undo_log row BEFORE URL launch (AGENTS.md hard rule).
     5. Launch things:///update?canceled=true&completed=true.
     6. Poll for status.
     7. Patch undo_log.
