@@ -15,6 +15,9 @@ tests/
 docs/
 CLAUDE.md Backups/
 
+# Personal agent instructions
+CLAUDE.local.md
+
 # Code-signing experiment artifacts (never commit the private key)
 dist_signed/
 build_tools/pyi_work/
