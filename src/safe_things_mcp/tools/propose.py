@@ -1022,6 +1022,8 @@ async def propose_apply_ai_tags(
 ) -> dict:
     """Propose applying AI tags to one or more to-dos.
 
+    Call get_sorting_rules first and follow it.
+
     MERGE MODEL: new tag set = existing tags ∪ add_tags. Never clobbers
     user tags. Undo restores the EXACT prior tag set.
 

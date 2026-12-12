@@ -19,6 +19,7 @@ from ..config import (
 from .. import build_stamp
 from ..models import HealthReport
 from ..services import things_repo
+from ..sorting_rules import SORTING_RULES
 from ..state import undo_log
 
 # The 5 canonical AI flag tags that must exist for the sort workflow.
@@ -207,6 +208,19 @@ def register(mcp: FastMCP) -> None:
             "created": created,
             "already_present": already_present,
         }
+
+    # No return type on purpose: with one, the SDK sends a structured result too,
+    # and the agent reads the rules as a single JSON line full of \n escapes.
+    @mcp.tool()
+    def get_sorting_rules():
+        """The rules for judging the user's tasks. Read-only.
+
+        Call this BEFORE sorting, organising, categorising, tagging,
+        scheduling, deduplicating or bulk-deleting tasks in ANY list (Inbox,
+        Today, Anytime, Someday, projects), and follow what it returns. Not
+        needed for a single action the user named directly.
+        """
+        return SORTING_RULES
 
     @mcp.tool()
     def help_docs() -> dict:

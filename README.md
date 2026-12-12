@@ -21,7 +21,7 @@ Most other Things MCP servers offer basic reads and direct URL-scheme writes. Sa
 | Reorder to-dos | yes | no | no | no |
 | Delete to Trash (not just cancel) | yes | yes | partial | no |
 | Claude Desktop extension as a signed app (macOS data permission sticks, no Full Disk Access) | yes | no | no | no |
-| Total tools | 62 | ~25 | 37 | ~10 |
+| Total tools | 60 | ~25 | 37 | ~10 |
 
 **Propose/confirm** -- every write previews what will change before anything is executed. You see what the agent is about to do and approve or reject it. Destructive and bulk operations can never be auto-confirmed.
 
@@ -310,6 +310,7 @@ Each `propose_*` call returns a preview for you to approve before anything is wr
 | Tool | What it does |
 |---|---|
 | `health` | Server status: DB path, Things running, auth token set, AppleScript state |
+| `get_sorting_rules` | The rules the agent reads before sorting, tagging, scheduling or bulk-deleting |
 | `recent_undo_log` | List of recent reversible actions |
 
 ---
@@ -439,7 +440,7 @@ Default bias: reuse existing lists. Avoid creating clutter.
 <details>
 <summary><strong>Guidance document</strong></summary>
 
-The agent-side reference ships inside the server (its MCP instructions and the `help_docs()` tool), so every client gets it automatically. It covers:
+The agent-side reference ships inside the server (its MCP instructions and the `get_sorting_rules()` and `help_docs()` tools), so every client gets it automatically. It covers:
 
 - The 90% soft confidence anchor (criteria-based, not a numeric gate)
 - Abstain criteria checklist

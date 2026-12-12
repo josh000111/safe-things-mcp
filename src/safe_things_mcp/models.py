@@ -146,7 +146,7 @@ class ProposeAddProjectInput(BaseModel):
     * ``headings`` non-empty → ``things:///json?data=<JSON>`` — the only
       mechanism for creating native section headings at project birth.
 
-    ``area`` (name) auto-creates the area if it doesn't exist.
+    ``area`` (name) must be an existing area; it is NOT auto-created.
     ``area_id`` puts the project under an existing area UUID.
     Pass at most one — they are mutually exclusive.
     ``when`` / ``deadline`` follow the same conventions as the to-do tools.
