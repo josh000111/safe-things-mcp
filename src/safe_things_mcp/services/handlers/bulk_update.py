@@ -16,6 +16,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 from .update_todo import _UPDATABLE_FIELDS, _normalize_for_undo
 
 KIND = "bulk_update"
@@ -79,29 +80,37 @@ async def execute(payload: dict) -> dict:
             "inverse_fields": inverse_fields,
         })
 
+    before_state = {
+        "items": items,
+        "count": len(items),
+        "changed": list(fields.keys()),
+        "applied_fields": fields,
+    }
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=None,
-        before_state={
-            "items": items,
-            "count": len(items),
-            "changed": list(fields.keys()),
-            "applied_fields": fields,
-        },
+        before_state=before_state,
         after_state=None,
         group_id=group_id,
     )
 
+    steps = []
     for item in items:
+        uid = item["target_uuid"]
         url = url_scheme.build_update_url(
-            id=item["target_uuid"],
+            id=uid,
             auth_token=auth_token,
             title=fields.get("title"),
             notes=fields.get("notes"),
             deadline=fields.get("deadline"),
             tags=fields.get("tags"),
         )
-        await url_scheme.launch(url)
+        steps.append(undo_guard.field_step(
+            uid, undo_guard.read("get_todo"), rows[uid], fields, url
+        ))
+    await undo_guard.send_and_verify(
+        entry_id, steps, action=KIND, before_state=before_state
+    )
 
     return {
         "action_kind": KIND,

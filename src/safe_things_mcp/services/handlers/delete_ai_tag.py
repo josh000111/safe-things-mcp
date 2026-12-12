@@ -30,6 +30,7 @@ import time
 
 from .. import applescript, things_repo
 from ...state import undo_log
+from . import undo_guard
 from ...config import WRITE_POLL_INTERVAL_SECONDS, WRITE_POLL_TIMEOUT_SECONDS
 
 KIND = "delete_ai_tag"
@@ -160,14 +161,19 @@ async def execute(payload: dict) -> dict:
     )
 
     delete_script = f'tell application "Things3" to delete tag "{safe_name}"'
-    await applescript.run_script(delete_script)
+    with undo_guard.undo_row(entry_id, lambda: name not in things_repo.get_tag_names()):
+        await applescript.run_script(delete_script)
 
-    # Poll until tag is gone from SQLite mirror
-    deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if name not in things_repo.get_tag_names():
-            break
-        await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
+        # Poll until tag is gone from SQLite mirror
+        deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if name not in things_repo.get_tag_names():
+                break
+            await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
+        else:
+            raise RuntimeError(
+                f"Timed out waiting for tag {name!r} to be deleted; it is still there."
+            )
 
     undo_log.attach_target(
         entry_id,

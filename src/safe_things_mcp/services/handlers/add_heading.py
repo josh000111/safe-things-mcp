@@ -21,6 +21,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 from .dummy_heading import make_dummy_title, is_dummy_heading
 
 KIND = "add_heading"
@@ -88,6 +89,10 @@ async def execute(payload: dict) -> dict:
         )
 
     dummy_title = make_dummy_title(name)
+    url = url_scheme.build_add_url_v2(
+        title=dummy_title,
+        list_id=project_id,
+    )
 
     entry_id = undo_log.record(
         action_kind=KIND,
@@ -100,16 +105,19 @@ async def execute(payload: dict) -> dict:
     # Use time-based created_after with 2s slack for sub-second skew.
     created_after = time.strftime(_CREATED_FMT, time.localtime(time.time() - 2))
 
-    url = url_scheme.build_add_url_v2(
-        title=dummy_title,
-        list_id=project_id,
-    )
-    await url_scheme.launch(url)
+    def created() -> bool:
+        match = things_repo.find_recent_by_title(dummy_title, created_after)
+        if match is None:
+            return False
+        undo_log.attach_target(entry_id, target_uuid=match["uuid"], after_state=match)
+        return True
 
-    verified = await _poll_for_new_heading(dummy_title, created_after)
-    undo_log.attach_target(
-        entry_id, target_uuid=verified["uuid"], after_state=verified
-    )
+    with undo_guard.undo_row(entry_id, created, lambda: undo_guard.NOT_CREATED):
+        await url_scheme.launch(url)
+        verified = await _poll_for_new_heading(dummy_title, created_after)
+        undo_log.attach_target(
+            entry_id, target_uuid=verified["uuid"], after_state=verified
+        )
 
     result = {
         "action_kind": KIND,

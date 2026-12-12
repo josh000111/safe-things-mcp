@@ -21,6 +21,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "complete_todo"
 
@@ -74,9 +75,12 @@ async def execute(payload: dict) -> dict:
         auth_token=auth_token,
         completed=True,
     )
-    await url_scheme.launch(url)
-
-    verified = await _poll_for_status(todo_id, {"completed"})
+    landed = await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.status_step(todo_id, undo_guard.read("get"), before_state, {"completed"}, url)],
+        action=KIND,
+    )
+    verified = landed[todo_id]
     undo_log.attach_target(entry_id, target_uuid=todo_id, after_state=verified)
 
     return {

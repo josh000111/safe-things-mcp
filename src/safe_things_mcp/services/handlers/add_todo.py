@@ -19,6 +19,7 @@ from ... import config
 from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "add_todo"
 
@@ -47,7 +48,8 @@ async def execute(payload: dict) -> dict:
     """Add the to-do. Pattern:
 
     1. Write the undo_log row *before* the URL scheme call (per the
-       CLAUDE.md V2 acceptance gate hard rule).
+       CLAUDE.md V2 acceptance gate hard rule). On failure the row is kept
+       only if the to-do turns out to exist (``undo_guard.undo_row``).
     2. Capture the pre-launch clock value (with 2s slack for sub-second
        skew between this process and SQLite's seconds-resolution
        ``created`` column).
@@ -61,15 +63,7 @@ async def execute(payload: dict) -> dict:
     title = payload["title"]
     list_id = payload.get("list_id") or "inbox"
 
-    entry_id = undo_log.record(
-        action_kind=KIND,
-        target_uuid=None,
-        before_state=None,
-        after_state=None,
-    )
-
-    created_after = (datetime.now() - _CLOCK_SLACK).strftime(_CREATED_FMT)
-
+    # Built before the row: a bad list_id then leaves nothing behind.
     url = url_scheme.build_add_url_v2(
         title=title,
         list_id=list_id,
@@ -79,12 +73,29 @@ async def execute(payload: dict) -> dict:
         tags=payload.get("tags"),
         checklist_items=payload.get("checklist"),
     )
-    await url_scheme.launch(url)
 
-    verified = await _poll_for_new_todo(title, created_after)
-    undo_log.attach_target(
-        entry_id, target_uuid=verified["uuid"], after_state=verified
+    entry_id = undo_log.record(
+        action_kind=KIND,
+        target_uuid=None,
+        before_state=None,
+        after_state=None,
     )
+
+    created_after = (datetime.now() - _CLOCK_SLACK).strftime(_CREATED_FMT)
+
+    def created() -> bool:
+        match = things_repo.find_recent_by_title(title, created_after)
+        if match is None:
+            return False
+        undo_log.attach_target(entry_id, target_uuid=match["uuid"], after_state=match)
+        return True
+
+    with undo_guard.undo_row(entry_id, created, lambda: undo_guard.NOT_CREATED):
+        await url_scheme.launch(url)
+        verified = await _poll_for_new_todo(title, created_after)
+        undo_log.attach_target(
+            entry_id, target_uuid=verified["uuid"], after_state=verified
+        )
 
     return {
         "action_kind": KIND,

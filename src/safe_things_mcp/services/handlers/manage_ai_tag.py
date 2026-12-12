@@ -11,6 +11,7 @@ import time
 
 from .. import applescript, things_repo
 from ...state import undo_log
+from . import undo_guard
 from ...config import WRITE_POLL_INTERVAL_SECONDS, WRITE_POLL_TIMEOUT_SECONDS
 
 KIND = "manage_ai_tag"
@@ -69,46 +70,70 @@ async def execute(payload: dict) -> dict:
         after_state=None,
     )
 
-    # Apply new name
-    if new_name:
-        safe_new_name = applescript.escape(new_name)
-        rename_script = (
-            f'tell application "Things3"\n'
-            f'    set name of tag "{safe_name}" to "{safe_new_name}"\n'
-            f'    return ""\n'
-            f'end tell'
-        )
-        await applescript.run_script(rename_script)
-        # After rename, the effective name changes — update for subsequent operations
-        effective_name = new_name
-    else:
-        effective_name = name
+    names_before = things_repo.get_tag_names()
+    reparented = False
 
-    # Apply new parent
-    if new_parent:
-        safe_effective = applescript.escape(effective_name)
-        safe_new_parent = applescript.escape(new_parent)
-        # Ensure new parent exists
-        if new_parent not in things_repo.get_tag_names():
-            parent_create_script = (
-                f'tell application "Things3" to make new tag with properties {{name:"{safe_new_parent}"}}'
+    def anything_changed() -> bool:
+        names = things_repo.get_tag_names()
+        renamed = bool(new_name) and new_name != name and new_name in names and name not in names
+        if not (renamed or reparented):
+            return False
+        # Undo looks the tag up by this name, so it must be the current one.
+        actual = new_name if renamed else name
+        undo_log.attach_target(entry_id, target_uuid=actual, after_state={
+            "name": actual, "parent": new_parent if reparented else current_parent,
+        })
+        return True
+
+    with undo_guard.undo_row(
+        entry_id, anything_changed,
+        lambda: undo_guard.created_tags_note([new_parent], names_before),
+    ):
+        # Apply new name
+        if new_name:
+            safe_new_name = applescript.escape(new_name)
+            rename_script = (
+                f'tell application "Things3"\n'
+                f'    set name of tag "{safe_name}" to "{safe_new_name}"\n'
+                f'    return ""\n'
+                f'end tell'
             )
-            await applescript.run_script(parent_create_script)
-        reparent_script = (
-            f'tell application "Things3"\n'
-            f'    set parent tag of tag "{safe_effective}" to tag "{safe_new_parent}"\n'
-            f'    return ""\n'
-            f'end tell'
-        )
-        await applescript.run_script(reparent_script)
+            await applescript.run_script(rename_script)
+            # After rename, the effective name changes — update for subsequent operations
+            effective_name = new_name
+        else:
+            effective_name = name
 
-    # Poll until change is visible (check by effective name)
-    final_name = new_name or name
-    deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if final_name in things_repo.get_tag_names():
-            break
-        await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
+        # Apply new parent
+        if new_parent:
+            safe_effective = applescript.escape(effective_name)
+            safe_new_parent = applescript.escape(new_parent)
+            # Ensure new parent exists
+            if new_parent not in things_repo.get_tag_names():
+                parent_create_script = (
+                    f'tell application "Things3" to make new tag with properties {{name:"{safe_new_parent}"}}'
+                )
+                await applescript.run_script(parent_create_script)
+            reparent_script = (
+                f'tell application "Things3"\n'
+                f'    set parent tag of tag "{safe_effective}" to tag "{safe_new_parent}"\n'
+                f'    return ""\n'
+                f'end tell'
+            )
+            await applescript.run_script(reparent_script)
+            reparented = True
+
+        # Poll until change is visible (check by effective name)
+        final_name = new_name or name
+        deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if final_name in things_repo.get_tag_names():
+                break
+            await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
+        else:
+            raise RuntimeError(
+                f"Timed out waiting for tag {name!r} to be renamed to {final_name!r}."
+            )
 
     after_state = {"name": final_name, "parent": new_parent or current_parent}
     undo_log.attach_target(entry_id, target_uuid=final_name, after_state=after_state)

@@ -33,6 +33,7 @@ from .. import applescript, things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "move_todo"
 
@@ -104,8 +105,6 @@ async def execute(payload: dict) -> dict:
         inverse_params = _inverse_project(before)
         dimension = "project"
 
-    pre_modified = before.get("modified") or ""
-
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=todo_id,
@@ -125,16 +124,23 @@ async def execute(payload: dict) -> dict:
             f'    move to do id "{safe_id}" to list "Inbox"\n'
             f'end tell'
         )
-        await applescript.run_script(script)
+
+        async def send() -> None:
+            await applescript.run_script(script)
     else:
         url = url_scheme.build_update_url(
             id=todo_id,
             auth_token=auth_token,
             **move_params,
         )
-        await url_scheme.launch(url)
+        send = undo_guard.send_url(url)
 
-    verified = await _poll_for_modified_advance(todo_id, pre_modified)
+    landed = await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.move_step(todo_id, before, move_params, send)],
+        action=KIND,
+    )
+    verified = landed[todo_id]
     undo_log.attach_target(entry_id, target_uuid=todo_id, after_state=verified)
 
     return {

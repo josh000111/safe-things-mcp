@@ -23,6 +23,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import sort_session, undo_log
+from . import undo_guard
 from . import bulk_move
 
 KIND = "add_project"
@@ -64,16 +65,7 @@ async def execute(payload: dict) -> dict:
     # back to Inbox), then add_project (project cancelled) — correct order.
     group_id = sort_session.active()
 
-    entry_id = undo_log.record(
-        action_kind=KIND,
-        target_uuid=None,
-        before_state=None,
-        after_state=None,
-        group_id=group_id,
-    )
-
-    created_after = (datetime.now() - _CLOCK_SLACK).strftime(_CREATED_FMT)
-
+    # Validate and build before the row: a bad area must leave nothing behind.
     area = payload.get("area")
     if area:
         known = {a["title"] for a in things_repo.areas()}
@@ -94,12 +86,32 @@ async def execute(payload: dict) -> dict:
         tags=payload.get("tags"),
         headings=payload.get("headings"),
     )
-    await url_scheme.launch(url)
 
-    verified = await _poll_for_new_project(title, created_after)
-    undo_log.attach_target(
-        entry_id, target_uuid=verified["uuid"], after_state=verified
+    entry_id = undo_log.record(
+        action_kind=KIND,
+        target_uuid=None,
+        before_state=None,
+        after_state=None,
+        group_id=group_id,
     )
+
+    created_after = (datetime.now() - _CLOCK_SLACK).strftime(_CREATED_FMT)
+
+    def created() -> bool:
+        match = things_repo.find_recent_project_by_title(title, created_after)
+        if match is None:
+            return False
+        undo_log.attach_target(entry_id, target_uuid=match["uuid"], after_state=match)
+        sort_session.register_created_project(match["uuid"])
+        return True
+
+    with undo_guard.undo_row(entry_id, created, lambda: undo_guard.NOT_CREATED):
+        await url_scheme.launch(url)
+        verified = await _poll_for_new_project(title, created_after)
+        undo_log.attach_target(
+            entry_id, target_uuid=verified["uuid"], after_state=verified
+        )
+
     # An AI-created project is never "user-curated", so a later sort move into
     # it must NOT get the __NEWLY ADDED BY AI__ marker. Record it so
     # propose_bulk_move's auto-promote excludes it.
@@ -111,11 +123,19 @@ async def execute(payload: dict) -> dict:
     member_todo_ids = payload.get("member_todo_ids") or []
     populate_result = None
     if member_todo_ids:
-        populate_result = await bulk_move.execute({
-            "todo_ids": member_todo_ids,
-            "target": verified["uuid"],
-            "group_id": group_id,
-        })
+        try:
+            populate_result = await bulk_move.execute({
+                "todo_ids": member_todo_ids,
+                "target": verified["uuid"],
+                "group_id": group_id,
+            })
+        except Exception as exc:
+            # The project exists, so its row stays; bulk_move tidied its own.
+            raise RuntimeError(
+                f"Project {title!r} was created (id={verified['uuid']}, undo_id="
+                f"{entry_id}) but moving its to-dos into it failed: "
+                f"{undo_guard.redact(exc)}"
+            ) from None
 
     return {
         "action_kind": KIND,

@@ -13,6 +13,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "bulk_cancel"
 
@@ -63,22 +64,30 @@ async def execute(payload: dict) -> dict:
             "before_status": row.get("status"),
         })
 
+    before_state = {"items": items, "count": len(items)}
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=None,
-        before_state={"items": items, "count": len(items)},
+        before_state=before_state,
         after_state=None,
         group_id=group_id,
     )
 
+    steps = []
     for item in items:
+        uid = item["target_uuid"]
         url = url_scheme.build_update_url(
-            id=item["target_uuid"],
+            id=uid,
             auth_token=auth_token,
             canceled=True,
             completed=True,
         )
-        await url_scheme.launch(url)
+        steps.append(undo_guard.status_step(
+            uid, undo_guard.read("get_todo"), rows[uid], {"canceled"}, url
+        ))
+    await undo_guard.send_and_verify(
+        entry_id, steps, action=KIND, before_state=before_state
+    )
 
     return {
         "action_kind": KIND,

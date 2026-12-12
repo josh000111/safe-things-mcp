@@ -41,6 +41,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "update_todo"
 
@@ -82,7 +83,8 @@ async def execute(payload: dict) -> dict:
        to look like to put each changed field back where it was.
     4. Write undo_log row *before* the URL launch (CLAUDE.md hard rule).
     5. Launch ``things:///update?id=X&<fields>&auth-token=Y``.
-    6. Poll for the ``modified`` timestamp to advance past pre-launch.
+    6. Verify it landed (``undo_guard.send_and_verify``); an ignored URL
+       raises and leaves no undo row.
     7. Patch the undo_log row with after_state (verified row).
     """
     todo_id = payload["todo_id"]
@@ -112,7 +114,6 @@ async def execute(payload: dict) -> dict:
     ref_checks.require_todo(todo_id, before)
 
     inverse_fields = {f: _normalize_for_undo(f, before) for f in fields}
-    pre_modified = before.get("modified") or ""
 
     entry_id = undo_log.record(
         action_kind=KIND,
@@ -133,9 +134,12 @@ async def execute(payload: dict) -> dict:
         deadline=fields.get("deadline"),
         tags=fields.get("tags"),
     )
-    await url_scheme.launch(url)
-
-    verified = await _poll_for_modified_advance(todo_id, pre_modified)
+    landed = await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.field_step(todo_id, undo_guard.read("get_todo"), before, fields, url)],
+        action=KIND,
+    )
+    verified = landed[todo_id]
     undo_log.attach_target(entry_id, target_uuid=todo_id, after_state=verified)
 
     return {

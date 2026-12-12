@@ -31,6 +31,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "update_project"
 
@@ -90,7 +91,6 @@ async def execute(payload: dict) -> dict:
         )
 
     inverse_fields = {f: _normalize_for_undo(f, before) for f in fields}
-    pre_modified = before.get("modified") or ""
 
     entry_id = undo_log.record(
         action_kind=KIND,
@@ -112,9 +112,16 @@ async def execute(payload: dict) -> dict:
         tags=fields.get("tags"),
         area_id=fields.get("area_id"),
     )
-    await url_scheme.launch(url)
-
-    verified = await _poll_for_modified_advance(project_id, pre_modified)
+    # things.py rows call the project's area ``area``.
+    wanted = {("area" if f == "area_id" else f): v for f, v in fields.items()}
+    landed = await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.field_step(
+            project_id, undo_guard.read("get_project_row"), before, wanted, url
+        )],
+        action=KIND,
+    )
+    verified = landed[project_id]
     undo_log.attach_target(entry_id, target_uuid=project_id, after_state=verified)
 
     return {

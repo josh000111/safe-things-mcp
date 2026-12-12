@@ -15,6 +15,7 @@ from .. import applescript, things_repo
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log, ai_tag_routing
+from . import undo_guard
 from ...config import WRITE_POLL_INTERVAL_SECONDS, WRITE_POLL_TIMEOUT_SECONDS
 
 KIND = "apply_ai_tags"
@@ -92,98 +93,118 @@ async def execute(payload: dict) -> dict:
         group_id=group_id,
     )
 
-    # Ensure each new AI tag exists and is parented under AI_TAG_PARENT
-    safe_parent = applescript.escape(AI_TAG_PARENT)
-    if AI_TAG_PARENT not in existing_names:
-        parent_script = (
-            f'tell application "Things3" to make new tag with properties {{name:"{safe_parent}"}}'
+    names_before = set(existing_names)
+    new_tags = [t for item in items for t in item.get("add_tags") or []]
+
+    def anything_changed() -> bool:
+        touched = {
+            i["todo_uuid"] for i in undo_items
+            if undo_guard.tags_changed(i["todo_uuid"], i["inverse_tags"])
+        }
+        if not touched:
+            return False
+        # Every entry of a changed to-do stays: the same id may appear twice.
+        undo_log.update_before_state(
+            entry_id, {"items": [i for i in undo_items if i["todo_uuid"] in touched]}
         )
-        await applescript.run_script(parent_script)
-        existing_names = things_repo.get_tag_names()
+        return True
 
-    # Collect all unique new tags across all items
-    all_new_tags: set[str] = set()
-    for item in items:
-        all_new_tags.update(item.get("add_tags") or [])
+    with undo_guard.undo_row(
+        entry_id, anything_changed,
+        lambda: undo_guard.created_tags_note([AI_TAG_PARENT, *new_tags], names_before),
+    ):
+        # Ensure each new AI tag exists and is parented under AI_TAG_PARENT
+        safe_parent = applescript.escape(AI_TAG_PARENT)
+        if AI_TAG_PARENT not in existing_names:
+            parent_script = (
+                f'tell application "Things3" to make new tag with properties {{name:"{safe_parent}"}}'
+            )
+            await applescript.run_script(parent_script)
+            existing_names = things_repo.get_tag_names()
 
-    for tag_name in all_new_tags:
-        if tag_name not in existing_names:
-            safe_tag = applescript.escape(tag_name)
-            child_script = (
+        # Collect all unique new tags across all items
+        all_new_tags: set[str] = set()
+        for item in items:
+            all_new_tags.update(item.get("add_tags") or [])
+
+        for tag_name in all_new_tags:
+            if tag_name not in existing_names:
+                safe_tag = applescript.escape(tag_name)
+                child_script = (
+                    f'tell application "Things3"\n'
+                    f'    make new tag with properties {{name:"{safe_tag}", parent tag:tag "{safe_parent}"}}\n'
+                    f'    return ""\n'
+                    f'end tell'
+                )
+                await applescript.run_script(child_script)
+                # Poll until tag appears
+                deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
+                while time.monotonic() < deadline:
+                    if tag_name in things_repo.get_tag_names():
+                        break
+                    await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
+                else:
+                    raise RuntimeError(
+                        f"Timed out waiting for tag '{tag_name}' to appear in Things DB."
+                    )
+                existing_names = things_repo.get_tag_names()
+
+        # Apply merged tags to each todo via AppleScript
+        for undo_item in undo_items:
+            todo_uuid = undo_item["todo_uuid"]
+            add_tags = undo_item["added_tags"]
+
+            # Re-read current tags so that if the same uuid appears multiple times
+            # in items (e.g. one routing tag + one *Unclear*), each sub-apply
+            # stacks on top of what the previous one landed, not on stale pre-loop state.
+            current_todo = things_repo.get_todo(todo_uuid)
+            current_tags_now = list(current_todo.get("tags") or []) if current_todo else []
+
+            merged = sorted(set(current_tags_now) | set(add_tags))
+            safe_uuid = applescript.escape(todo_uuid)
+            tag_string = ",".join(applescript.escape(t) for t in merged)
+            assign_script = (
                 f'tell application "Things3"\n'
-                f'    make new tag with properties {{name:"{safe_tag}", parent tag:tag "{safe_parent}"}}\n'
+                f'    set tag names of to do id "{safe_uuid}" to "{tag_string}"\n'
                 f'    return ""\n'
                 f'end tell'
             )
-            await applescript.run_script(child_script)
-            # Poll until tag appears
+            await applescript.run_script(assign_script)
+
+            # Poll until all add_tags appear in the task's tag set
             deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
             while time.monotonic() < deadline:
-                if tag_name in things_repo.get_tag_names():
+                current = things_repo.get_todo(todo_uuid)
+                current_tags = set(current.get("tags") or []) if current else set()
+                if all(t in current_tags for t in add_tags):
                     break
                 await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
             else:
                 raise RuntimeError(
-                    f"Timed out waiting for tag '{tag_name}' to appear in Things DB."
+                    f"Timed out waiting for tags to appear on to-do '{todo_uuid}'."
                 )
-            existing_names = things_repo.get_tag_names()
 
-    # Apply merged tags to each todo via AppleScript
-    for undo_item in undo_items:
-        todo_uuid = undo_item["todo_uuid"]
-        add_tags = undo_item["added_tags"]
-
-        # Re-read current tags so that if the same uuid appears multiple times
-        # in items (e.g. one routing tag + one *Unclear*), each sub-apply
-        # stacks on top of what the previous one landed, not on stale pre-loop state.
-        current_todo = things_repo.get_todo(todo_uuid)
-        current_tags_now = list(current_todo.get("tags") or []) if current_todo else []
-
-        merged = sorted(set(current_tags_now) | set(add_tags))
-        safe_uuid = applescript.escape(todo_uuid)
-        tag_string = ",".join(applescript.escape(t) for t in merged)
-        assign_script = (
-            f'tell application "Things3"\n'
-            f'    set tag names of to do id "{safe_uuid}" to "{tag_string}"\n'
-            f'    return ""\n'
-            f'end tell'
-        )
-        await applescript.run_script(assign_script)
-
-        # Poll until all add_tags appear in the task's tag set
-        deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            current = things_repo.get_todo(todo_uuid)
-            current_tags = set(current.get("tags") or []) if current else set()
-            if all(t in current_tags for t in add_tags):
-                break
-            await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
-        else:
-            raise RuntimeError(
-                f"Timed out waiting for tags to appear on to-do '{todo_uuid}'."
-            )
-
-    # Write ai_tag_routing rows
-    for item in items:
-        todo_uuid = item["todo_uuid"]
-        add_tags = item.get("add_tags") or []
-        routing = item.get("routing") or {}
-        for tag_name in add_tags:
-            if routing:
-                dest_kind = routing.get("dest_kind")
-                dest_uuid = routing.get("dest_uuid")
-                transient = bool(routing.get("transient", False))
-            else:
-                dest_kind = None
-                dest_uuid = None
-                transient = False
-            ai_tag_routing.upsert(
-                tag_name=tag_name,
-                todo_uuid=todo_uuid,
-                dest_kind=dest_kind,
-                dest_uuid=dest_uuid,
-                transient=transient,
-            )
+        # Write ai_tag_routing rows
+        for item in items:
+            todo_uuid = item["todo_uuid"]
+            add_tags = item.get("add_tags") or []
+            routing = item.get("routing") or {}
+            for tag_name in add_tags:
+                if routing:
+                    dest_kind = routing.get("dest_kind")
+                    dest_uuid = routing.get("dest_uuid")
+                    transient = bool(routing.get("transient", False))
+                else:
+                    dest_kind = None
+                    dest_uuid = None
+                    transient = False
+                ai_tag_routing.upsert(
+                    tag_name=tag_name,
+                    todo_uuid=todo_uuid,
+                    dest_kind=dest_kind,
+                    dest_uuid=dest_uuid,
+                    transient=transient,
+                )
 
     undo_log.attach_target(
         entry_id,

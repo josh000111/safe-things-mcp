@@ -2,7 +2,8 @@
 
 Each item is dispatched sequentially via the URL scheme and its UUID is
 polled and captured individually. One ``undo_log`` row covers the whole
-batch with per-item resolved UUIDs in ``after_state``.
+batch with per-item resolved UUIDs in ``after_state``, updated as each one
+arrives, so a partial failure can still be undone.
 
 Undo soft-cancels every added task (completed+canceled, moved out of
 active lists). Requires ``THINGS_AUTH_TOKEN`` for undo; the add itself
@@ -17,6 +18,7 @@ from ... import config
 from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "bulk_add_todo"
 
@@ -49,6 +51,27 @@ async def execute(payload: dict) -> dict:
     if not items:
         raise ValueError("bulk_add_todo requires a non-empty items list.")
 
+    # Determine add sequence. Top-inserting lists (inbox, today) place each new
+    # task at the TOP, so adding [A, B, C] produces visible order [C, B, A].
+    # Reversing the add sequence makes the last-added item (the caller's first)
+    # land on top, giving the intended visible order [A, B, C].
+    is_top_inserting = list_id.lower() in _TOP_INSERTING_LISTS
+    add_sequence = list(reversed(items)) if (preserve_order and is_top_inserting) else items
+
+    # Built before the row: a bad list_id or title then leaves nothing behind.
+    urls = [
+        url_scheme.build_add_url_v2(
+            title=spec.get("title", ""),
+            list_id=list_id,
+            notes=spec.get("notes"),
+            when=spec.get("when"),
+            deadline=spec.get("deadline"),
+            tags=spec.get("tags"),
+            checklist_items=spec.get("checklist"),
+        )
+        for spec in add_sequence
+    ]
+
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=None,
@@ -57,38 +80,39 @@ async def execute(payload: dict) -> dict:
         group_id=group_id,
     )
 
-    # Determine add sequence. Top-inserting lists (inbox, today) place each new
-    # task at the TOP, so adding [A, B, C] produces visible order [C, B, A].
-    # Reversing the add sequence makes the last-added item (the caller's first)
-    # land on top, giving the intended visible order [A, B, C].
-    is_top_inserting = list_id.lower() in _TOP_INSERTING_LISTS
-    add_sequence = list(reversed(items)) if (preserve_order and is_top_inserting) else items
-
     # resolved_map tracks uuid per spec index so we can report in the
     # caller's original order regardless of add direction.
     resolved_by_index: dict[int, dict] = {}
-    for add_idx, spec in enumerate(add_sequence):
-        # Map back to the original index to keep the returned list stable.
-        original_idx = (len(items) - 1 - add_idx) if (preserve_order and is_top_inserting) else add_idx
-        title = spec.get("title", "")
-        created_after = (datetime.now() - _CLOCK_SLACK).strftime(_CREATED_FMT)
-        url = url_scheme.build_add_url_v2(
-            title=title,
-            list_id=list_id,
-            notes=spec.get("notes"),
-            when=spec.get("when"),
-            deadline=spec.get("deadline"),
-            tags=spec.get("tags"),
-            checklist_items=spec.get("checklist"),
-        )
-        await url_scheme.launch(url)
-        verified = await _poll_for_new_todo(title, created_after)
-        resolved_by_index[original_idx] = {"uuid": verified["uuid"], "title": title}
+    in_flight: tuple[int, str, str] | None = None  # (index, title, created_after)
+
+    def save() -> None:
+        done = [resolved_by_index[i] for i in sorted(resolved_by_index)]
+        undo_log.update_after_state(entry_id, {"items": done, "count": len(done)})
+
+    def any_added() -> bool:
+        if in_flight and in_flight[0] not in resolved_by_index:
+            index, title, created_after = in_flight
+            match = things_repo.find_recent_by_title(title, created_after)
+            seen = {it["uuid"] for it in resolved_by_index.values()}
+            if match is not None and match["uuid"] not in seen:
+                resolved_by_index[index] = {"uuid": match["uuid"], "title": title}
+                save()
+        return bool(resolved_by_index)
+
+    with undo_guard.undo_row(entry_id, any_added, lambda: undo_guard.NOT_CREATED):
+        for add_idx, (spec, url) in enumerate(zip(add_sequence, urls, strict=True)):
+            # Map back to the original index to keep the returned list stable.
+            original_idx = (len(items) - 1 - add_idx) if (preserve_order and is_top_inserting) else add_idx
+            title = spec.get("title", "")
+            created_after = (datetime.now() - _CLOCK_SLACK).strftime(_CREATED_FMT)
+            in_flight = (original_idx, title, created_after)
+            await url_scheme.launch(url)
+            verified = await _poll_for_new_todo(title, created_after)
+            resolved_by_index[original_idx] = {"uuid": verified["uuid"], "title": title}
+            save()
 
     # Report resolved todos in the caller's original intended order.
     resolved = [resolved_by_index[i] for i in range(len(items))]
-
-    undo_log.update_after_state(entry_id, {"items": resolved, "count": len(resolved)})
 
     return {
         "action_kind": KIND,

@@ -14,6 +14,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "cancel_project"
 
@@ -57,9 +58,14 @@ async def execute(payload: dict) -> dict:
         auth_token=auth_token,
         canceled=True,
     )
-    await url_scheme.launch(url)
-
-    verified = await _poll_for_project_status(project_id, {"canceled"})
+    landed = await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.status_step(
+            project_id, undo_guard.read("get_project_row"), before_state, {"canceled"}, url
+        )],
+        action=KIND,
+    )
+    verified = landed[project_id]
     undo_log.attach_target(entry_id, target_uuid=project_id, after_state=verified)
 
     return {

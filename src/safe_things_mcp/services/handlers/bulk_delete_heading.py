@@ -14,6 +14,7 @@ from ... import config
 from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from ...state import undo_log
+from . import undo_guard
 from .dummy_heading import is_dummy_heading
 from .delete_heading import _resolve_heading_uuid
 from .update_heading import resolve_pinned_heading_uuid
@@ -65,6 +66,7 @@ async def execute(payload: dict) -> dict:
     # resolution so confirm acts on exactly what the preview showed.
     pinned_items = payload.get("heading_items") or []
     items: list[dict] = []
+    rows: dict[str, dict] = {}
     seen: set[str] = set()
     for i, ref in enumerate(heading_ids_or_names):
         pin = pinned_items[i] if i < len(pinned_items) else None
@@ -91,28 +93,37 @@ async def execute(payload: dict) -> dict:
                 f"Heading {uuid!r} is already status={row.get('status')!r}. "
                 "Bulk delete aborts before any mutation — remove it from the list."
             )
+        rows[uuid] = row
         items.append({
             "target_uuid": uuid,
             "title": row.get("title"),
             "status": row.get("status"),
         })
 
+    before_state = {"items": items, "count": len(items)}
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=None,
-        before_state={"items": items, "count": len(items)},
+        before_state=before_state,
         after_state=None,
         group_id=group_id,
     )
 
+    steps = []
     for item in items:
+        uid = item["target_uuid"]
         url = url_scheme.build_update_url(
-            id=item["target_uuid"],
+            id=uid,
             auth_token=auth_token,
             canceled=True,
             completed=True,
         )
-        await url_scheme.launch(url)
+        steps.append(undo_guard.status_step(
+            uid, undo_guard.read("get_todo"), rows[uid], {"canceled", "completed"}, url
+        ))
+    await undo_guard.send_and_verify(
+        entry_id, steps, action=KIND, before_state=before_state
+    )
 
     return {
         "action_kind": KIND,

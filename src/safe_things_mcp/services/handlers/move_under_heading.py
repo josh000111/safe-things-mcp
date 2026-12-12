@@ -5,12 +5,14 @@ Algorithm:
 1. Validate project and all todos exist (fail-fast before any mutation).
 2. Capture prior to-do order and per-task inverse project membership.
 3. Write undo_log row BEFORE any mutation (CLAUDE.md V2 gate).
-4. Find-or-create the marker (idempotent — reuses existing marker if present).
-5. Patch the undo_log with marker_uuid and marker_created.
-6. Move each todo into the project via URL scheme.
-7. Poll each todo until it shows the new project membership (so reorder
-   doesn't run against stale state).
-8. Reorder: [pre-existing todos] → [marker] → [newly moved todos].
+4. Find-or-create the marker and separator (idempotent), patching the row as
+   each one is created.
+5. Move each todo into the project via URL scheme.
+6. Poll until each todo shows the new project membership; fail if one does not.
+7. Reorder: [pre-existing todos] → [marker] → [newly moved todos].
+
+On failure the row keeps only what changed (created markers, moved to-dos), and
+``reordered`` tells undo whether there is an order to restore.
 
 Undo (LIFO): restore prior order → move tasks back → cancel marker if created here.
 
@@ -27,6 +29,7 @@ from .. import applescript, things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 from .dummy_heading import AI_NEWLY_ADDED_HEADING, AI_SEPARATOR_RULE
 from .move_todo import _inverse_project
 
@@ -103,62 +106,104 @@ async def execute(payload: dict) -> dict:
     prior_order = things_repo.get_container_todo_uuids("project", project_id)
 
     # Write undo_log BEFORE any mutation (V2 acceptance gate).
-    entry_id = undo_log.record(
-        action_kind=KIND,
-        target_uuid=None,
-        before_state={
-            "project_id": project_id,
-            "prior_order": prior_order,
-            "items": items,
-            "marker_uuid": None,
-            "marker_created": None,
-            "separator_uuid": None,
-            "separator_created": None,
-        },
-        after_state=None,
-        group_id=group_id,
-    )
-
-    # Find-or-create the separator rule and marker (idempotent).
-    separator_uuid, separator_created, marker_uuid, marker_created = (
-        await _find_or_create_separator_and_marker(project_id, auth_token)
-    )
-    undo_log.update_before_state(entry_id, {
+    state: dict[str, Any] = {
         "project_id": project_id,
         "prior_order": prior_order,
         "items": items,
-        "marker_uuid": marker_uuid,
-        "marker_created": marker_created,
-        "separator_uuid": separator_uuid,
-        "separator_created": separator_created,
-    })
+        "marker_uuid": None,
+        "marker_created": None,
+        "separator_uuid": None,
+        "separator_created": None,
+        "reordered": False,
+    }
+    entry_id = undo_log.record(
+        action_kind=KIND,
+        target_uuid=None,
+        before_state=state,
+        after_state=None,
+        group_id=group_id,
+    )
+    in_flight: tuple[str, str, str] | None = None  # (state key, title, created_after)
 
-    # Move todos into the project.
-    for item in items:
-        url = url_scheme.build_update_url(
-            id=item["target_uuid"],
-            auth_token=auth_token,
-            list_id=project_id,
-        )
-        await url_scheme.launch(url)
+    def save() -> None:
+        undo_log.update_before_state(entry_id, state)
 
-    # Poll each todo until Things confirms the new project membership.
-    for item in items:
-        await _poll_until_in_project(item["target_uuid"], project_id)
+    def note_created(key: str, uuid: str, created: bool) -> None:
+        state[f"{key}_uuid"], state[f"{key}_created"] = uuid, created
+        save()
 
-    # Reorder: pre-existing (sans separator & marker) → separator → marker → new todos.
-    moved_uuids = [item["target_uuid"] for item in items]
-    new_order = _build_new_order(prior_order, separator_uuid, marker_uuid, moved_uuids)
-    await _reorder_project(project_id, new_order)
+    def moved(uid: str) -> bool:
+        row = things_repo.get_todo(uid)
+        if row is None:
+            raise RuntimeError(f"to-do {uid} could not be read")
+        return undo_guard.differs(row, rows[uid], undo_guard.MOVE_FIELDS)
+
+    def anything_changed() -> bool:
+        if in_flight:
+            key, title, created_after = in_flight
+            match = things_repo.find_recent_by_title(title, created_after)
+            if match is not None:
+                note_created(key, match["uuid"], True)
+        changed_items = [i for i in items if moved(i["target_uuid"])]
+        created = state["marker_created"] or state["separator_created"]
+        if not (changed_items or created or state["reordered"]):
+            return False
+        state["items"] = changed_items
+        save()
+        return True
+
+    with undo_guard.undo_row(entry_id, anything_changed):
+        # Find-or-create the marker, then the separator rule (idempotent).
+        existing = _find_separator_and_marker(project_id)
+        for key, title, poll in (
+            ("marker", AI_NEWLY_ADDED_HEADING, _poll_for_marker),
+            ("separator", AI_SEPARATOR_RULE, _poll_for_separator),
+        ):
+            if existing[key] is not None:
+                note_created(key, existing[key], False)
+                continue
+            created_after = time.strftime(_CREATED_FMT, time.localtime(time.time() - 2))
+            url = url_scheme.build_add_url_v2(title=title, list_id=project_id)
+            in_flight = (key, title, created_after)
+            await url_scheme.launch(url)
+            note_created(key, (await poll(created_after))["uuid"], True)
+            in_flight = None
+        separator_uuid, marker_uuid = state["separator_uuid"], state["marker_uuid"]
+
+        # Move todos into the project, and fail unless every one lands.
+        steps = [
+            undo_guard.Step(
+                uid,
+                undo_guard.read("get_todo"),
+                landed=lambda row: undo_guard.in_container(row, project_id),
+                changed=lambda row, uid=uid: undo_guard.differs(
+                    row, rows[uid], undo_guard.MOVE_FIELDS
+                ),
+                send=undo_guard.send_url(url_scheme.build_update_url(
+                    id=uid, auth_token=auth_token, list_id=project_id,
+                )),
+            )
+            for uid in (item["target_uuid"] for item in items)
+        ]
+        outcome = await undo_guard.send_and_poll(steps)
+        if outcome.missed or outcome.error:
+            raise RuntimeError(undo_guard.describe_failure(KIND, outcome))
+
+        # Reorder: pre-existing (sans separator & marker) → separator → marker → new todos.
+        moved_uuids = [item["target_uuid"] for item in items]
+        new_order = _build_new_order(prior_order, separator_uuid, marker_uuid, moved_uuids)
+        await _reorder_project(project_id, new_order)
+        state["reordered"] = True
+        save()
 
     return {
         "action_kind": KIND,
         "undo_id": entry_id,
         "project_id": project_id,
         "separator_uuid": separator_uuid,
-        "separator_created": separator_created,
+        "separator_created": state["separator_created"],
         "marker_uuid": marker_uuid,
-        "marker_created": marker_created,
+        "marker_created": state["marker_created"],
         "moved_count": len(items),
         "final_order": new_order,
     }
@@ -191,8 +236,9 @@ async def undo(undo_entry: dict) -> dict:
             "Cannot undo move_under_ai_heading without SAFE_THINGS_MCP_ALLOW_APPLESCRIPT=1."
         )
 
-    # Step 1: Restore prior to-do order via AppleScript.
-    if prior_order:
+    # Step 1: Restore prior to-do order via AppleScript. Rows without the flag
+    # predate it and may have been reordered.
+    if prior_order and before.get("reordered", True):
         await _reorder_project(project_id, prior_order)
 
     # Step 2: Move tasks back to their original lists.
@@ -288,49 +334,17 @@ def _build_new_order(
     return clean_prior + [separator_uuid, marker_uuid] + moved_uuids
 
 
-async def _find_or_create_separator_and_marker(
-    project_id: str,
-    auth_token: str,
-) -> tuple[str, bool, str, bool]:
-    """Return (separator_uuid, sep_created, marker_uuid, marker_created).
-
-    Idempotent — reuses existing separator and/or marker if already present.
-    Ensures the separator task exists directly above the marker task.
-    """
+def _find_separator_and_marker(project_id: str) -> dict[str, str | None]:
+    """UUIDs of the marker and separator already in the project, if any."""
+    found: dict[str, str | None] = {"marker": None, "separator": None}
     proj = things_repo.project(project_id)
-    existing_marker: str | None = None
-    existing_separator: str | None = None
-
-    if proj is not None:
-        for item in (proj.get("items") or []):
-            if item.get("type") == "to-do":
-                if item.get("title") == AI_NEWLY_ADDED_HEADING:
-                    existing_marker = item["uuid"]
-                elif item.get("title") == AI_SEPARATOR_RULE:
-                    existing_separator = item["uuid"]
-
-    marker_created = False
-    separator_created = False
-
-    if existing_marker is None:
-        # Create the marker heading task.
-        created_after = time.strftime(_CREATED_FMT, time.localtime(time.time() - 2))
-        url = url_scheme.build_add_url_v2(title=AI_NEWLY_ADDED_HEADING, list_id=project_id)
-        await url_scheme.launch(url)
-        verified = await _poll_for_marker(created_after)
-        existing_marker = verified["uuid"]
-        marker_created = True
-
-    if existing_separator is None:
-        # Create the separator task.
-        created_after = time.strftime(_CREATED_FMT, time.localtime(time.time() - 2))
-        url = url_scheme.build_add_url_v2(title=AI_SEPARATOR_RULE, list_id=project_id)
-        await url_scheme.launch(url)
-        verified = await _poll_for_separator(created_after)
-        existing_separator = verified["uuid"]
-        separator_created = True
-
-    return existing_separator, separator_created, existing_marker, marker_created
+    for item in (proj or {}).get("items") or []:
+        if item.get("type") == "to-do":
+            if item.get("title") == AI_NEWLY_ADDED_HEADING:
+                found["marker"] = item["uuid"]
+            elif item.get("title") == AI_SEPARATOR_RULE:
+                found["separator"] = item["uuid"]
+    return found
 
 
 async def _poll_for_marker(created_after: str) -> dict:
@@ -360,18 +374,6 @@ async def _poll_for_separator(created_after: str) -> dict:
                 f"separator {AI_SEPARATOR_RULE!r} to appear in Things. "
                 "Is the Things app running with URL scheme enabled?"
             )
-        await asyncio.sleep(config.WRITE_POLL_INTERVAL_SECONDS)
-
-
-async def _poll_until_in_project(todo_id: str, project_id: str) -> None:
-    """Wait until Things confirms the task is in the project (or best-effort timeout)."""
-    deadline = asyncio.get_running_loop().time() + config.WRITE_POLL_TIMEOUT_SECONDS
-    while True:
-        row = things_repo.get_todo(todo_id)
-        if row is not None and row.get("project") == project_id:
-            return
-        if asyncio.get_running_loop().time() >= deadline:
-            return  # best-effort; proceed with reorder
         await asyncio.sleep(config.WRITE_POLL_INTERVAL_SECONDS)
 
 

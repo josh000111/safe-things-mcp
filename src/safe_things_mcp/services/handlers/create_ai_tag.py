@@ -17,6 +17,7 @@ import time
 
 from .. import applescript, things_repo
 from ...state import undo_log
+from . import undo_guard
 from ...config import WRITE_POLL_INTERVAL_SECONDS, WRITE_POLL_TIMEOUT_SECONDS
 
 KIND = "create_ai_tag"
@@ -69,35 +70,45 @@ async def execute(payload: dict) -> dict:
             "note": f"Tag '{name}' already exists — no-op.",
         }
 
-    safe_name = applescript.escape(name)
-    safe_parent = applescript.escape(parent)
+    def created() -> bool:
+        if name not in things_repo.get_tag_names():
+            return False
+        undo_log.attach_target(entry_id, target_uuid=name, after_state={"created": True, "existed": False})
+        return True
 
-    # Ensure parent tag exists
-    parent_exists = parent in existing_names
-    if not parent_exists:
-        parent_script = f'tell application "Things3" to make new tag with properties {{name:"{safe_parent}"}}'
-        await applescript.run_script(parent_script)
+    with undo_guard.undo_row(
+        entry_id, created,
+        lambda: undo_guard.created_tags_note([parent], existing_names),
+    ):
+        safe_name = applescript.escape(name)
+        safe_parent = applescript.escape(parent)
 
-    # Create child tag parented under the parent
-    child_script = (
-        f'tell application "Things3"\n'
-        f'    make new tag with properties {{name:"{safe_name}", parent tag:tag "{safe_parent}"}}\n'
-        f'    return ""\n'
-        f'end tell'
-    )
-    await applescript.run_script(child_script)
+        # Ensure parent tag exists
+        parent_exists = parent in existing_names
+        if not parent_exists:
+            parent_script = f'tell application "Things3" to make new tag with properties {{name:"{safe_parent}"}}'
+            await applescript.run_script(parent_script)
 
-    # Poll until tag is visible in SQLite mirror
-    deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if name in things_repo.get_tag_names():
-            break
-        await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
-    else:
-        raise RuntimeError(
-            f"Timed out waiting for tag '{name}' to appear in Things DB. "
-            "The tag may have been created but the read-only mirror hasn't updated."
+        # Create child tag parented under the parent
+        child_script = (
+            f'tell application "Things3"\n'
+            f'    make new tag with properties {{name:"{safe_name}", parent tag:tag "{safe_parent}"}}\n'
+            f'    return ""\n'
+            f'end tell'
         )
+        await applescript.run_script(child_script)
+
+        # Poll until tag is visible in SQLite mirror
+        deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if name in things_repo.get_tag_names():
+                break
+            await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
+        else:
+            raise RuntimeError(
+                f"Timed out waiting for tag '{name}' to appear in Things DB. "
+                "The tag may have been created but the read-only mirror hasn't updated."
+            )
 
     undo_log.attach_target(entry_id, target_uuid=name, after_state={"created": True, "existed": False})
 

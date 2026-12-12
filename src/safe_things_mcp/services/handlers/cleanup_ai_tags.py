@@ -18,6 +18,7 @@ from .. import applescript, things_repo
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log, ai_tag_routing
+from . import undo_guard
 from ...config import WRITE_POLL_INTERVAL_SECONDS, WRITE_POLL_TIMEOUT_SECONDS
 
 KIND = "cleanup_ai_tags"
@@ -47,7 +48,7 @@ async def execute(payload: dict) -> dict:
         raise ValueError("cleanup_ai_tags requires at least one todo_uuid.")
 
     # Refuse the whole batch if any id is a project/heading/area, before any mutation.
-    ref_checks.check_todos(todo_uuids, things_repo.get_todo)
+    found = ref_checks.check_todos(todo_uuids, things_repo.get_todo)
 
     # Query transient routing rows for these todos (transient=1 only)
     transient_rows = ai_tag_routing.get_transient_for_todos(todo_uuids)
@@ -88,44 +89,59 @@ async def execute(payload: dict) -> dict:
         group_id=group_id,
     )
 
-    # Strip transient tags from each affected todo
-    ids_to_delete: list[str] = []
-    for undo_item in undo_items:
-        todo_uuid = undo_item["todo_uuid"]
-        inverse_tags: list[str] = undo_item["inverse_tags"]
-        stripped_tags: list[str] = undo_item["stripped_tags"]
-        rows: list[dict[str, Any]] = undo_item["routing_rows"]
+    def anything_changed() -> bool:
+        stripped = [
+            i for i in undo_items
+            # A to-do that was already gone cannot have been stripped.
+            if found.get(i["todo_uuid"]) is not None
+            and undo_guard.tags_changed(i["todo_uuid"], i["inverse_tags"])
+        ]
+        if not stripped:
+            return False
+        undo_log.update_before_state(entry_id, {"items": stripped})
+        # Their routing rows are used up, as on success; undo restores them.
+        ai_tag_routing.delete_by_ids([r["id"] for i in stripped for r in i["routing_rows"]])
+        return True
 
-        # Compute reduced tag set: current minus transient tags
-        reduced = sorted(set(inverse_tags) - set(stripped_tags))
-        safe_uuid = applescript.escape(todo_uuid)
-        tag_string = ",".join(applescript.escape(t) for t in reduced)
-        assign_script = (
-            f'tell application "Things3"\n'
-            f'    set tag names of to do id "{safe_uuid}" to "{tag_string}"\n'
-            f'    return ""\n'
-            f'end tell'
-        )
-        await applescript.run_script(assign_script)
+    with undo_guard.undo_row(entry_id, anything_changed):
+        # Strip transient tags from each affected todo
+        ids_to_delete: list[str] = []
+        for undo_item in undo_items:
+            todo_uuid = undo_item["todo_uuid"]
+            inverse_tags: list[str] = undo_item["inverse_tags"]
+            stripped_tags: list[str] = undo_item["stripped_tags"]
+            rows: list[dict[str, Any]] = undo_item["routing_rows"]
 
-        # Poll until stripped tags are gone
-        deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            current = things_repo.get_todo(todo_uuid)
-            current_tag_set = set(current.get("tags") or []) if current else set()
-            if not any(t in current_tag_set for t in stripped_tags):
-                break
-            await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
-        else:
-            raise RuntimeError(
-                f"Timed out waiting for transient tags to be removed from to-do '{todo_uuid}'."
+            # Compute reduced tag set: current minus transient tags
+            reduced = sorted(set(inverse_tags) - set(stripped_tags))
+            safe_uuid = applescript.escape(todo_uuid)
+            tag_string = ",".join(applescript.escape(t) for t in reduced)
+            assign_script = (
+                f'tell application "Things3"\n'
+                f'    set tag names of to do id "{safe_uuid}" to "{tag_string}"\n'
+                f'    return ""\n'
+                f'end tell'
             )
+            await applescript.run_script(assign_script)
 
-        ids_to_delete.extend(r["id"] for r in rows)
+            # Poll until stripped tags are gone
+            deadline = time.monotonic() + WRITE_POLL_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                current = things_repo.get_todo(todo_uuid)
+                current_tag_set = set(current.get("tags") or []) if current else set()
+                if not any(t in current_tag_set for t in stripped_tags):
+                    break
+                await asyncio.sleep(WRITE_POLL_INTERVAL_SECONDS)
+            else:
+                raise RuntimeError(
+                    f"Timed out waiting for transient tags to be removed from to-do '{todo_uuid}'."
+                )
 
-    # Delete the consumed ai_tag_routing rows
-    if ids_to_delete:
-        ai_tag_routing.delete_by_ids(ids_to_delete)
+            ids_to_delete.extend(r["id"] for r in rows)
+
+        # Delete the consumed ai_tag_routing rows
+        if ids_to_delete:
+            ai_tag_routing.delete_by_ids(ids_to_delete)
 
     undo_log.attach_target(
         entry_id,

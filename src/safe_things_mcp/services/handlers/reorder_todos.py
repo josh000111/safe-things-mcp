@@ -16,6 +16,7 @@ from ... import config
 from .. import applescript, things_repo, url_scheme
 from .. import preview_names as pn
 from ...state import undo_log
+from . import undo_guard
 from .dummy_heading import AI_NEWLY_ADDED_HEADING
 
 KIND = "reorder_todos"
@@ -103,63 +104,80 @@ async def execute(payload: dict) -> dict:
                     "Pass allow_existing_reorder=true to override."
                 )
 
-    # Create dummy heading tasks for each native heading that needs conversion
-    if dummy_creation_plan:
-        created_after = time.strftime(_CREATED_FMT, time.localtime(time.time() - 2))
-        for entry in dummy_creation_plan:
-            # Use raw name with __ wrappers (not make_dummy_title) so the title
-            # is discoverable by the caller without knowing the uppercase transform.
-            dummy_title = f"__{entry['name']}__"
-            url = url_scheme.build_add_url_v2(title=dummy_title, list_id=container_id)
-            await url_scheme.launch(url)
-            new_item = await _poll_for_dummy(dummy_title, created_after)
-            created_dummy_uuids.append(new_item["uuid"])
-
-    # Splice dummy UUIDs into master_order at their todo_position indices.
-    # Iterate in reverse so earlier inserts don't shift later positions.
-    for entry, dummy_uuid in reversed(list(zip(dummy_creation_plan, created_dummy_uuids))):
-        master_order.insert(entry["todo_position"], dummy_uuid)
-
-    # Race-window check (call 2): abort if unexpected UUIDs appeared since propose
-    current_after = things_repo.get_container_todo_uuids(container_type, container_id)
-    unexpected = set(current_after) - set(original_order) - set(created_dummy_uuids)
-    if unexpected:
-        raise RuntimeError(
-            f"stale: {len(unexpected)} unexpected UUID(s) appeared in "
-            f"'{container_id}' since propose — re-propose required. "
-            f"Unexpected: {sorted(unexpected)}"
-        )
-
-    # Write undo_log BEFORE AppleScript (V2 acceptance gate)
+    # Write undo_log BEFORE any mutation, dummies included (V2 acceptance gate).
+    before_state = {
+        "container_type": container_type,
+        "container_id": container_id,
+        "original_order": original_order,
+        "created_dummy_uuids": created_dummy_uuids,
+        "reordered": False,
+    }
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=None,
-        before_state={
-            "container_type": container_type,
-            "container_id": container_id,
-            "original_order": original_order,
-            "created_dummy_uuids": created_dummy_uuids,
-        },
+        before_state=before_state,
         after_state=None,
     )
+    in_flight: tuple[str, str] | None = None  # (dummy title, created_after)
 
-    # Build and run AppleScript reorder command
-    escaped_id = applescript.escape(container_id)
-    uuids_str = ",".join(applescript.escape(u) for u in master_order)
-    if container_type == "list":
-        script = (
-            f'tell application "Things3" to '
-            f'_private_experimental_ reorder to dos in list "{escaped_id}" '
-            f'with ids "{uuids_str}"'
-        )
-    else:
-        script = (
-            f'tell application "Things3" to '
-            f'_private_experimental_ reorder to dos in project id "{escaped_id}" '
-            f'with ids "{uuids_str}"'
-        )
+    def anything_changed() -> bool:
+        if in_flight:
+            match = things_repo.find_recent_by_title(*in_flight)
+            if match is not None and match["uuid"] not in created_dummy_uuids:
+                created_dummy_uuids.append(match["uuid"])
+                undo_log.update_before_state(entry_id, before_state)
+        return bool(created_dummy_uuids) or before_state["reordered"]
 
-    await applescript.run_script(script)
+    with undo_guard.undo_row(entry_id, anything_changed):
+        # Create dummy heading tasks for each native heading that needs conversion
+        if dummy_creation_plan:
+            created_after = time.strftime(_CREATED_FMT, time.localtime(time.time() - 2))
+            for entry in dummy_creation_plan:
+                # Use raw name with __ wrappers (not make_dummy_title) so the title
+                # is discoverable by the caller without knowing the uppercase transform.
+                dummy_title = f"__{entry['name']}__"
+                url = url_scheme.build_add_url_v2(title=dummy_title, list_id=container_id)
+                in_flight = (dummy_title, created_after)
+                await url_scheme.launch(url)
+                new_item = await _poll_for_dummy(dummy_title, created_after)
+                created_dummy_uuids.append(new_item["uuid"])
+                undo_log.update_before_state(entry_id, before_state)
+                in_flight = None
+
+        # Splice dummy UUIDs into master_order at their todo_position indices.
+        # Iterate in reverse so earlier inserts don't shift later positions.
+        for entry, dummy_uuid in reversed(list(zip(dummy_creation_plan, created_dummy_uuids))):
+            master_order.insert(entry["todo_position"], dummy_uuid)
+
+        # Race-window check (call 2): abort if unexpected UUIDs appeared since propose
+        current_after = things_repo.get_container_todo_uuids(container_type, container_id)
+        unexpected = set(current_after) - set(original_order) - set(created_dummy_uuids)
+        if unexpected:
+            raise RuntimeError(
+                f"stale: {len(unexpected)} unexpected UUID(s) appeared in "
+                f"'{container_id}' since propose — re-propose required. "
+                f"Unexpected: {sorted(unexpected)}"
+            )
+
+        # Build and run AppleScript reorder command
+        escaped_id = applescript.escape(container_id)
+        uuids_str = ",".join(applescript.escape(u) for u in master_order)
+        if container_type == "list":
+            script = (
+                f'tell application "Things3" to '
+                f'_private_experimental_ reorder to dos in list "{escaped_id}" '
+                f'with ids "{uuids_str}"'
+            )
+        else:
+            script = (
+                f'tell application "Things3" to '
+                f'_private_experimental_ reorder to dos in project id "{escaped_id}" '
+                f'with ids "{uuids_str}"'
+            )
+
+        await applescript.run_script(script)
+        before_state["reordered"] = True
+        undo_log.update_before_state(entry_id, before_state)
 
     return {
         "action_kind": KIND,
@@ -193,6 +211,11 @@ async def undo(undo_entry: dict) -> dict:
                 canceled=True,
             )
             await url_scheme.launch(url)
+
+    # Rows without the flag predate it and were only written after a reorder.
+    if not before.get("reordered", True):
+        undo_log.delete(undo_entry["id"])
+        return {"undone": True, "action_kind": KIND}
 
     # Restore original order via AppleScript (dummies excluded — they're being deleted)
     escaped_id = applescript.escape(container_id)

@@ -20,6 +20,7 @@ from ... import config
 from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from ...state import undo_log
+from . import undo_guard
 from .dummy_heading import is_dummy_heading, extract_name_from_dummy
 from .update_heading import (
     _find_dummy_heading_in_project,
@@ -99,9 +100,14 @@ async def execute(payload: dict) -> dict:
         canceled=True,
         completed=True,
     )
-    await url_scheme.launch(url)
-
-    verified = await _poll_for_status(heading_uuid, {"canceled", "completed"})
+    landed = await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.status_step(
+            heading_uuid, undo_guard.read("get"), before, {"canceled", "completed"}, url
+        )],
+        action=KIND,
+    )
+    verified = landed[heading_uuid]
     undo_log.attach_target(entry_id, target_uuid=heading_uuid, after_state=verified)
 
     return {

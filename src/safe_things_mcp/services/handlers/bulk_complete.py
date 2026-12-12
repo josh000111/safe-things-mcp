@@ -5,9 +5,9 @@ Pattern (shared with every ``bulk_*`` handler in this directory):
 * Snapshot per-item before-state into a single ``undo_log`` row (items
   list under ``before_state``). One log entry → one ``undo()`` call
   reverses the whole batch.
-* Launch URLs sequentially, awaiting each.
-* No per-item polling. Bulk ops trade single-target verification for
-  throughput; the user can re-query if they care.
+* Launch URLs sequentially, then verify every item landed
+  (:mod:`undo_guard`). A partial failure keeps only the changed items in
+  the row, so ``undo()`` touches nothing else.
 
 This kind is in :data:`config.NEVER_BYPASS_KINDS` — even with
 ``SAFE_THINGS_MCP_AUTO_CONFIRM=1`` an explicit ``confirm_action`` is required.
@@ -21,6 +21,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "bulk_complete"
 
@@ -67,20 +68,28 @@ async def execute(payload: dict) -> dict:
             "before_status": row.get("status"),
         })
 
+    before_state = {"items": items, "count": len(items)}
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=None,
-        before_state={"items": items, "count": len(items)},
+        before_state=before_state,
         after_state=None,
     )
 
+    steps = []
     for item in items:
+        uid = item["target_uuid"]
         url = url_scheme.build_update_url(
-            id=item["target_uuid"],
+            id=uid,
             auth_token=auth_token,
             completed=True,
         )
-        await url_scheme.launch(url)
+        steps.append(undo_guard.status_step(
+            uid, undo_guard.read("get_todo"), rows[uid], {"completed"}, url
+        ))
+    await undo_guard.send_and_verify(
+        entry_id, steps, action=KIND, before_state=before_state
+    )
 
     return {
         "action_kind": KIND,

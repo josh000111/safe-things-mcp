@@ -12,6 +12,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 
 KIND = "append_checklist"
 
@@ -47,6 +48,7 @@ async def execute(payload: dict) -> dict:
     ref_checks.require_todo(todo_id, todo)
 
     before_items = things_repo.get_checklist_items(todo_id)
+    before = undo_guard.checklist_snapshot(todo_id, before_items)
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=todo_id,
@@ -57,11 +59,12 @@ async def execute(payload: dict) -> dict:
     url = url_scheme.build_append_checklist_url(
         todo_id=todo_id, items=items, auth_token=auth_token
     )
-    await url_scheme.launch(url)
-
-    after_items = await _poll_for_item_count(
-        todo_id, expected_count=len(before_items) + len(items)
+    await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.checklist_step(todo_id, before, before["titles"] + items, url)],
+        action=KIND,
     )
+    after_items = things_repo.get_checklist_items(todo_id)
     undo_log.attach_target(entry_id, target_uuid=todo_id, after_state={"items": after_items})
 
     return {

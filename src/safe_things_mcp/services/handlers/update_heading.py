@@ -25,6 +25,7 @@ from .. import things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 from .dummy_heading import make_dummy_title, is_dummy_heading, extract_name_from_dummy
 
 KIND = "update_heading"
@@ -53,7 +54,7 @@ async def execute(payload: dict) -> dict:
     4. Snapshot before_state.
     5. Write undo_log row BEFORE URL launch (CLAUDE.md hard rule).
     6. Launch things:///update.
-    7. Poll for modified advance.
+    7. Verify it landed; an ignored URL raises and leaves no undo row.
     8. Patch undo_log.
     """
     project_id = payload["project_id"]
@@ -89,7 +90,6 @@ async def execute(payload: dict) -> dict:
             "renamed with update_heading. Native headings require AppleScript (step 5)."
         )
 
-    pre_modified = before.get("modified") or ""
     old_title = before.get("title", "")
 
     entry_id = undo_log.record(
@@ -104,9 +104,15 @@ async def execute(payload: dict) -> dict:
         auth_token=auth_token,
         title=new_dummy_title,
     )
-    await url_scheme.launch(url)
-
-    verified = await _poll_for_modified_advance(heading_uuid, pre_modified)
+    landed = await undo_guard.send_and_verify(
+        entry_id,
+        [undo_guard.field_step(
+            heading_uuid, undo_guard.read("get_todo"), before,
+            {"title": new_dummy_title}, url,
+        )],
+        action=KIND,
+    )
+    verified = landed[heading_uuid]
     undo_log.attach_target(entry_id, target_uuid=heading_uuid, after_state=verified)
 
     return {

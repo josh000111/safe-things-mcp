@@ -17,6 +17,7 @@ from .. import applescript, things_repo, url_scheme
 from .. import preview_names as pn
 from .. import ref_checks
 from ...state import undo_log
+from . import undo_guard
 from .move_todo import (
     _REJECT_KEYWORDS,
     _WHEN_KEYWORDS,
@@ -98,15 +99,16 @@ async def execute(payload: dict) -> dict:
             "move_params": move_params,
         })
 
+    before_state = {
+        "items": items,
+        "count": len(items),
+        "dimension": dimension,
+        "target": target,
+    }
     entry_id = undo_log.record(
         action_kind=KIND,
         target_uuid=None,
-        before_state={
-            "items": items,
-            "count": len(items),
-            "dimension": dimension,
-            "target": target,
-        },
+        before_state=before_state,
         after_state=None,
         group_id=group_id,
     )
@@ -117,15 +119,33 @@ async def execute(payload: dict) -> dict:
             for it in items
         )
         script = f'tell application "Things3"\n{lines}\nend tell'
-        await applescript.run_script(script)
+
+        async def run_inbox_move() -> None:
+            await applescript.run_script(script)
+
+        # One script moves the whole batch, so only the first step sends.
+        sends = [run_inbox_move] + [None] * (len(items) - 1)
     else:
-        for item in items:
-            url = url_scheme.build_update_url(
+        sends = [
+            undo_guard.send_url(url_scheme.build_update_url(
                 id=item["target_uuid"],
                 auth_token=auth_token,
                 **item["move_params"],
+            ))
+            for item in items
+        ]
+
+    await undo_guard.send_and_verify(
+        entry_id,
+        [
+            undo_guard.move_step(
+                item["target_uuid"], rows[item["target_uuid"]], item["move_params"], send
             )
-            await url_scheme.launch(url)
+            for item, send in zip(items, sends, strict=True)
+        ],
+        action=KIND,
+        before_state=before_state,
+    )
 
     return {
         "action_kind": KIND,
