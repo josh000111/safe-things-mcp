@@ -54,3 +54,6 @@ If a step can't run in the current environment, say so explicitly. Never silentl
 - Python 3.11+. Run everything through `uv run ...` (never bare `python`).
 - `tests/` is gitignored except for a handful of force-added regression tests. Add new
   regression tests for fixes with `git add -f`.
+- Live tests (`tests/*_live.py`) change the Things database, so they are skipped unless you
+  opt in with `SAFE_THINGS_MCP_LIVE_TESTS=1`. Only do that against a throwaway database (see
+  Hard rules).

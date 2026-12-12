@@ -8,10 +8,32 @@ load time.
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from safe_things_mcp import config
 from safe_things_mcp.state import db as state_db
+
+LIVE_TESTS_ENV = "SAFE_THINGS_MCP_LIVE_TESTS"
+
+
+def pytest_collection_modifyitems(items):
+    """Skip ``*_live.py`` tests unless explicitly asked for.
+
+    They create and delete items in whatever Things database this account has.
+    """
+    if os.environ.get(LIVE_TESTS_ENV) == "1":
+        return
+    # skipif, placed first, so this reason wins over a live file's own skipif.
+    skip = pytest.mark.skipif(
+        True,
+        reason=f"Live test (changes the Things database). Set {LIVE_TESTS_ENV}=1 to run, "
+        "on a throwaway database only.",
+    )
+    for item in items:
+        if item.path.name.endswith("_live.py"):
+            item.add_marker(skip, append=False)
 
 
 @pytest.fixture(autouse=True)
