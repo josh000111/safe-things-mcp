@@ -79,14 +79,14 @@ cd safe-things-mcp
 
 The script freezes the server, wraps it in a small signed app called **SafeThingsMCP**, and writes `dist_mcpb/safe-things-mcp.mcpb`. The app is signed with a certificate the script creates on your Mac the first time it runs. The key never leaves your machine.
 
-1. In Claude Desktop, open **Settings > Extensions** and drag in `dist_mcpb/safe-things-mcp.mcpb`. Paste your Things auth token when asked (see [First-run setup](#first-run-setup)).
+1. In Claude Desktop, open **Settings > Desktop app** and click **Manage** next to **Extensions** (older versions: **Settings > Extensions**). Under **Advanced settings**, click **Install Extension…** and choose `dist_mcpb/safe-things-mcp.mcpb`. Paste your Things auth token when asked (see [First-run setup](#first-run-setup)).
 2. Ask Claude *"What's in my Things inbox?"*. The first read fails with a message saying macOS is blocking access. That's expected: macOS never shows a popup for this permission.
 3. Open **System Settings > Privacy & Security > Files & Folders**, find **SafeThingsMCP**, and turn on **Data shared by Things and affiliated apps**.
 4. Ask again. It works from now on.
 
 One install covers both the Chat and Code tabs. If you also add a manual config inside Claude Desktop, give it a different name: two servers with the same name collide, and only one of them answers.
 
-**Updating:** `git pull`, re-run `./build_tools/build_mcpb.sh`, and drag the new file in. The permission carries over as long as you build on the same Mac, because macOS ties it to the app's ID and your Mac's signing certificate.
+**Updating:** `git pull`, re-run `./build_tools/build_mcpb.sh`, and install the new file the same way. The permission carries over as long as you build on the same Mac, because macOS ties it to the app's ID and your Mac's signing certificate.
 
 **Why build it yourself?** A ready-made download would need an Apple Developer ID and notarization to get past Gatekeeper. Building locally avoids that and keeps the signing key on your own Mac.
 

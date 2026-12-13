@@ -179,14 +179,16 @@ cat <<EOM
 ==> Done. Claude Desktop extension:
     $OUT_FILE
 
-Install: drag the .mcpb into Claude Desktop > Settings > Extensions and paste your
-Things auth token (Things > Settings > General > Manage).
+Install: in Claude Desktop, open Settings > Desktop app > Extensions (Manage),
+or Settings > Extensions in older versions. Under Advanced settings, click
+"Install Extension..." and choose the file above. Paste your Things auth token
+(Things > Settings > General > Manage).
 
 First use: ask Claude something like "what's in my Things inbox?". macOS silently
 blocks that first read (no popup is ever shown). Open System Settings > Privacy &
 Security > Files & Folders > "SafeThingsMCP" and turn on "Data shared by Things
 and affiliated apps". No restart needed.
 
-Updates: pull, re-run this script, drag the new file in. The permission is kept
-as long as you build on the same Mac.
+Updates: pull, re-run this script, install the new file the same way. The
+permission is kept as long as you build on the same Mac.
 EOM
