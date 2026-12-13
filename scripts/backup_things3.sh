@@ -38,36 +38,6 @@ echo "${BOLD}║    Things 3 Database Backup Utility v2   ║${RESET}"
 echo "${BOLD}╚══════════════════════════════════════════╝${RESET}"
 echo ""
 
-# ── ⚠️  Cloud Sync Warning — must confirm before proceeding ───────────────────
-echo "${BOLD}${RED}╔══════════════════════════════════════════════════════════════╗${RESET}"
-echo "${BOLD}${RED}║                    ⚠️   IMPORTANT WARNING                    ║${RESET}"
-echo "${BOLD}${RED}╠══════════════════════════════════════════════════════════════╣${RESET}"
-echo "${BOLD}${RED}║                                                              ║${RESET}"
-echo "${BOLD}${RED}║   DEACTIVATE THINGS CLOUD SYNC BEFORE CONTINUING.           ║${RESET}"
-echo "${BOLD}${RED}║                                                              ║${RESET}"
-echo "${BOLD}${RED}║   In Things 3:                                               ║${RESET}"
-echo "${BOLD}${RED}║   Things 3 Menu → Preferences → Things Cloud → Log Out      ║${RESET}"
-echo "${BOLD}${RED}║   (or disable sync) BEFORE running this backup.             ║${RESET}"
-echo "${BOLD}${RED}║                                                              ║${RESET}"
-echo "${BOLD}${RED}║   This ensures no in-flight sync write can interfere        ║${RESET}"
-echo "${BOLD}${RED}║   with the database at the moment of backup.                ║${RESET}"
-echo "${BOLD}${RED}║                                                              ║${RESET}"
-echo "${BOLD}${RED}╚══════════════════════════════════════════════════════════════╝${RESET}"
-echo ""
-echo -n "  Have you disabled Things Cloud Sync? Type YES to continue, or press Ctrl+C to abort: "
-read SYNC_CONFIRM
-
-if [[ "${SYNC_CONFIRM}" != "YES" ]]; then
-    echo ""
-    echo "${YELLOW}  Backup aborted. Please disable Things Cloud Sync first, then re-run the script.${RESET}"
-    echo ""
-    exit 0
-fi
-
-echo ""
-success "Confirmed. Proceeding with backup..."
-echo ""
-
 # ── 1. Resolve source container folder ────────────────────────────────────────
 CONTAINER_DIR="${HOME}/Library/Group Containers/JLMPQHK86H.com.culturedcode.ThingsMac"
 
@@ -79,7 +49,8 @@ fi
 THINGS_DATA_DIRS=("${CONTAINER_DIR}"/ThingsData-*(N))   # (N) = no-error if no match
 
 if [[ ${#THINGS_DATA_DIRS[@]} -eq 0 ]]; then
-    error "No 'ThingsData-*' folder found inside:\n  $CONTAINER_DIR"
+    # A macOS permission block looks the same as an empty folder here.
+    error "Can't see any 'ThingsData-*' folder inside:\n  $CONTAINER_DIR\n\nmacOS is probably blocking the app you ran this from. Open System Settings >\nPrivacy & Security > Files & Folders, expand that app (for example Terminal), turn on\n'Data shared by Things and affiliated apps', then run this again."
 fi
 
 if [[ ${#THINGS_DATA_DIRS[@]} -gt 1 ]]; then
@@ -125,19 +96,22 @@ fi
 # Ensures SQLite WAL/SHM files are flushed and merged before we copy.
 THINGS_RUNNING=false
 
-if pgrep -x "Things 3" > /dev/null 2>&1; then
+# The process is "Things3" (no space). -U limits the check to this account, so
+# Things running under another macOS user doesn't count.
+things_running() { pgrep -U "$(id -u)" -x "Things3" > /dev/null 2>&1; }
+
+if things_running; then
     THINGS_RUNNING=true
     warn "Things 3 is currently running."
     info "Sending a graceful quit command (saves all data first)..."
 
-    osascript -e 'tell application "Things3" to quit' 2>/dev/null || \
-    osascript -e 'tell application "Things 3" to quit' 2>/dev/null || true
+    osascript -e 'tell application "Things3" to quit' 2>/dev/null || true
 
     # Wait up to 10 seconds for Things to fully exit
     WAIT=0
-    while pgrep -x "Things 3" > /dev/null 2>&1; do
+    while things_running; do
         sleep 1
-        (( WAIT++ ))
+        (( ++WAIT ))
         if [[ $WAIT -ge 10 ]]; then
             warn "Things 3 did not quit within 10 seconds."
             warn "Proceeding anyway — WAL/SHM files may be included in the backup."
@@ -145,7 +119,7 @@ if pgrep -x "Things 3" > /dev/null 2>&1; then
         fi
     done
 
-    if ! pgrep -x "Things 3" > /dev/null 2>&1; then
+    if ! things_running; then
         success "Things 3 closed cleanly."
     fi
 else
@@ -201,7 +175,7 @@ fi
 # ── 9. Re-launch Things 3 if it was running before ────────────────────────────
 if [[ "$THINGS_RUNNING" == true ]]; then
     info "Re-launching Things 3..."
-    open -a "Things 3" 2>/dev/null || warn "Could not re-launch Things 3 automatically. Please open it manually."
+    open -a "Things3" 2>/dev/null || warn "Could not re-launch Things 3 automatically. Please open it manually."
 fi
 
 # ── 10. Success summary ───────────────────────────────────────────────────────
@@ -224,4 +198,10 @@ echo ""
 echo "  ${BOLD}To restore:${RESET} Quit Things 3, then replace"
 echo "  'Things Database.${PKG_EXT}' in your ThingsData-* folder"
 echo "  with this backup file. Relaunch Things 3."
+echo ""
+echo "  ${BOLD}${YELLOW}If you use Things Cloud, when restoring:${RESET} disconnect from the internet"
+echo "  first, then turn Things Cloud off in Things before reconnecting. When you turn"
+echo "  it back on, choose 'Keep only the to-dos from this device', or the cloud copy"
+echo "  will overwrite what you restored. Full guide:"
+echo "  https://culturedcode.com/things/support/articles/2803595/"
 echo ""
