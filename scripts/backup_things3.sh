@@ -100,6 +100,15 @@ THINGS_RUNNING=false
 # Things running under another macOS user doesn't count.
 things_running() { pgrep -U "$(id -u)" -x "Things3" > /dev/null 2>&1; }
 
+# Reopen Things on any exit, so a failed backup doesn't leave it closed.
+reopen_things() {
+    if [[ "$THINGS_RUNNING" == true ]]; then
+        info "Re-launching Things 3..."
+        open -a "Things3" 2>/dev/null || warn "Could not re-launch Things 3 automatically. Please open it manually."
+    fi
+}
+trap reopen_things EXIT
+
 if things_running; then
     THINGS_RUNNING=true
     warn "Things 3 is currently running."
@@ -127,9 +136,12 @@ else
 fi
 
 # ── 6. Build the timestamped destination path ─────────────────────────────────
-TIMESTAMP=$(date +"%Y-%m-%d_%H%M")
+TIMESTAMP=$(date +"%Y-%m-%d_%H%M%S")
 DEST_NAME="Things Database_${TIMESTAMP}.${PKG_EXT}"
 DEST_PATH="${DEST_DIR}/${DEST_NAME}"
+
+# ditto merges into an existing folder, and a failed check deletes it, so never reuse one.
+[[ -e "$DEST_PATH" ]] && error "A backup with this name already exists:\n  $DEST_PATH\nRun the script again."
 
 info "Backup filename: $DEST_NAME"
 
@@ -155,12 +167,15 @@ success "Copy complete."
 info "Running SQLite integrity check on backup..."
 
 SQLITE_FILE=$(find "$DEST_PATH" -maxdepth 1 -name "*.sqlite" | head -1)
+CHECK_RESULT="passed ✓"
 
 if [[ -z "$SQLITE_FILE" ]]; then
+    CHECK_RESULT="NOT RUN (no .sqlite file found)"
     warn "No .sqlite file found inside the backup package — skipping integrity check."
     warn "This may be normal if the package uses a non-standard filename."
 else
-    INTEGRITY=$(sqlite3 "$SQLITE_FILE" "PRAGMA integrity_check;" 2>&1)
+    # sqlite3 exits non-zero on an unreadable file; without the || set -e would stop here.
+    INTEGRITY=$(sqlite3 "$SQLITE_FILE" "PRAGMA integrity_check;" 2>&1) || INTEGRITY="sqlite3 failed: $INTEGRITY"
 
     if [[ "$INTEGRITY" == "ok" ]]; then
         success "Integrity check passed (PRAGMA integrity_check → ok)."
@@ -172,13 +187,7 @@ else
     fi
 fi
 
-# ── 9. Re-launch Things 3 if it was running before ────────────────────────────
-if [[ "$THINGS_RUNNING" == true ]]; then
-    info "Re-launching Things 3..."
-    open -a "Things3" 2>/dev/null || warn "Could not re-launch Things 3 automatically. Please open it manually."
-fi
-
-# ── 10. Success summary ───────────────────────────────────────────────────────
+# ── 9. Success summary (the EXIT trap above reopens Things) ───────────────────
 BACKUP_SIZE=$(du -sh "$DEST_PATH" 2>/dev/null | awk '{print $1}')
 
 echo ""
@@ -191,13 +200,14 @@ echo "  $DEST_PATH"
 echo ""
 echo "  ${BOLD}Backup size:${RESET}       $BACKUP_SIZE"
 echo "  ${BOLD}Timestamp:${RESET}         $TIMESTAMP"
-echo "  ${BOLD}Integrity check:${RESET}   passed ✓"
+echo "  ${BOLD}Integrity check:${RESET}   $CHECK_RESULT"
 echo ""
 echo "  ${YELLOW}The original database was NOT modified.${RESET}"
 echo ""
-echo "  ${BOLD}To restore:${RESET} Quit Things 3, then replace"
-echo "  'Things Database.${PKG_EXT}' in your ThingsData-* folder"
-echo "  with this backup file. Relaunch Things 3."
+echo "  ${BOLD}To restore:${RESET} Quit Things 3. In your ThingsData-* folder, rename"
+echo "  'Things Database.${PKG_EXT}' to 'Things Database.${PKG_EXT}.old'. Copy this"
+echo "  backup into the folder and rename the copy to 'Things Database.${PKG_EXT}'."
+echo "  Then relaunch Things 3."
 echo ""
 echo "  ${BOLD}${YELLOW}If you use Things Cloud, when restoring:${RESET} disconnect from the internet"
 echo "  first, then turn Things Cloud off in Things before reconnecting. When you turn"
