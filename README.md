@@ -546,7 +546,7 @@ Tip: after any routine finishes, you can undo the entire run with a single `undo
 
 ## Status
 
-V1 (read + Inbox-create) and V2 (full write parity) are complete, including AI-assisted tagging and sorting with abstain-and-flag safety. All mutating operations go through propose/confirm with full undo support.
+Reading and full write support are complete, including AI-assisted tagging and sorting with abstain-and-flag safety. Most mutating operations go through propose/confirm with full undo support.
 
 **Tool surface covers:**
 - All Things lists (Inbox, Today, Upcoming, Anytime, Someday, Logbook, Trash)
