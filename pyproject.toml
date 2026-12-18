@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = []
 dependencies = [
-    "mcp>=1.2.0",
+    "mcp>=1.2.0,<2",  # v2 renamed FastMCP and removed mcp.server.fastmcp; port deliberately later
     "things.py>=0.0.15",
     "pydantic>=2.7",
 ]

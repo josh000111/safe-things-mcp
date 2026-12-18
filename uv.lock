@@ -721,7 +721,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mcp", specifier = ">=1.2.0" },
+    { name = "mcp", specifier = ">=1.2.0,<2" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "things-py", specifier = ">=0.0.15" },
 ]
